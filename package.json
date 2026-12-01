@@ -10,7 +10,7 @@
   "scripts": {
     "dev": "node --env-file=.env src/server.ts",
     "build": "tsc -p tsconfig.build.json",
-    "start": "node --env-file=.env dist/server.js",
+    "start": "node --env-file-if-exists=.env dist/server.js",
     "test": "node --test tests/*.test.ts",
     "seed:demo": "node src/scripts/seed-demo-data.ts",
     "seed:availability": "node --env-file-if-exists=.env src/scripts/seed-availability.ts",

@@ -3,6 +3,8 @@ import { log } from "./logging.ts";
 export const MODEL_REQUEST_LIMITS = {
   perProcess: 100,
   perMinute: 10,
+  // Upper bound on sequential model calls while handling one caller utterance.
+  perTurn: 4,
   maxOutputTokens: 256,
 } as const;
 

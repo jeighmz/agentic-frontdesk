@@ -124,6 +124,45 @@ No call recording is enabled by this application.
 `GET /healthz` is an unauthenticated liveness check only. It does not establish
 cloud dependency readiness. All voice routes require a valid Twilio signature.
 
+## Agentic referral showcase (MODE=referrals-demo)
+
+`MODE=referrals-demo` runs the full referral scheduling flow — the agent loop,
+read-only observation tools, deterministic booking authorization and the
+monitor — entirely in memory with generated synthetic data. It needs no Cosmos
+DB, Elasticsearch, or Azure OpenAI. Data is seeded at startup (100 fictional
+patients, 10 demo clinics, 14 days of slots) and resets on restart.
+
+```dotenv
+MODE=referrals-demo
+PUBLIC_BASE_URL=https://random-words.trycloudflare.com
+TWILIO_AUTH_TOKEN=your-twilio-account-auth-token
+MONITOR_TOKEN=any-string-at-least-16-chars
+```
+
+Without Azure configuration, a deterministic LLM-free demo agent plays the
+model's role: it observes current data through the same read-only tools
+(`identify_patient`, `search_availability`) before committing to one structured
+intent, so the agentic loop is exercised end to end with zero model calls and
+no cost. Each observation is logged as an `agent_tool_observed` event (tool
+name and outcome only — never caller speech).
+
+Try, in order: **"My name is Terry Armstrong"** (or "patient one"), **"Do you
+have anything tomorrow morning?"**, **"The first one works for me"**, then
+**"Sounds good, go ahead"**. Booking still requires that final explicit
+confirmation, and all appointment writes go through the same ETag-guarded
+booking flow used in cloud referral mode. Phrasing support in the demo agent is
+intentionally modest; unrecognized speech gets a clarifying reprompt.
+
+To showcase the real model-driven loop on the same synthetic in-memory data,
+additionally set `REFERRAL_AI_ENABLED=true` with `AZURE_OPENAI_ENDPOINT` and
+`AZURE_OPENAI_DEPLOYMENT` (Entra sign-in as in referral mode); the Azure
+interpreter then replaces the scripted agent.
+
+With `MONITOR_TOKEN` set, the observability dashboard at
+`PUBLIC_BASE_URL/monitor?token=<MONITOR_TOKEN>` shows live transcripts, the
+identified fictional patient, and the in-memory slot inventory, exactly as it
+does against Cosmos.
+
 ## Cloud-backed demo
 
 Set `MODE=cloud` and fill all cloud variables in `.env`.
@@ -178,6 +217,10 @@ npm run typecheck
 npm run build
 npm start
 ```
+
+`npm start` loads `.env` if present; environment variables supplied by the
+hosting platform take precedence. On Render, set the required variables in the
+service's environment settings and use `npm start` as the start command.
 
 ## Seed referral demo data into Cosmos DB
 
@@ -657,8 +700,9 @@ Set `MONITOR_TOKEN` (at least 16 characters) to enable a read-only dashboard at
   are captured in memory by wrapping the voice handler, so they work with both
   the `gather` and `relay` transports and are lost on restart. Memory is bounded
   (20 most recent calls, 60 turns per call, truncated text).
-- **Appointment slots**: in referrals mode, the next upcoming demo slots across
-  all clinics from Cosmos (including `booked`/`blocked` status, clinic names
+- **Appointment slots**: in referral modes, the next upcoming demo slots across
+  all clinics from the referral store (Cosmos, or memory in `referrals-demo`,
+  including `booked`/`blocked` status, clinic names
   cached for five minutes); in demo/cloud mode, the state-store slots with
   booked status derived from appointments. Once a patient and referral are
   identified on the selected call, the panel automatically narrows to that

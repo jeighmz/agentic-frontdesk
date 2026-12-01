@@ -2,9 +2,11 @@ import assert from "node:assert/strict";
 import { afterEach, beforeEach, mock, test } from "node:test";
 import { AzureOpenAI } from "openai";
 import { readConfig } from "../src/config.ts";
-import { AzureReferralInterpreter, type ReferralContext, type ReferralIntent } from "../src/referral-interpreter.ts";
+import {
+  AzureReferralInterpreter, type ReferralAgentTools, type ReferralContext, type ReferralIntent,
+} from "../src/referral-interpreter.ts";
 import { AzurePlanner } from "../src/adapters.ts";
-import { ModelRequestGuard, ModelUsageLimitError } from "../src/model-guard.ts";
+import { MODEL_REQUEST_LIMITS, ModelRequestGuard, ModelUsageLimitError } from "../src/model-guard.ts";
 
 beforeEach(() => {
   mock.method(console, "log", () => {});
@@ -67,6 +69,63 @@ function interpreter(response: unknown, status = 200, guard = new ModelRequestGu
   return { planner: new AzureReferralInterpreter(config, sdk, guard), requests, sdk };
 }
 
+function toolCall(name: string, args: unknown) {
+  return {
+    id: "synthetic-completion", object: "chat.completion", created: 0, model: "test-deployment",
+    choices: [{
+      index: 0, finish_reason: "tool_calls",
+      message: {
+        role: "assistant", content: null, refusal: null,
+        tool_calls: [{ id: "synthetic-tool-0", type: "function", function: { name, arguments: JSON.stringify(args) } }],
+      },
+    }],
+  };
+}
+
+type RequestBody = {
+  tools: { function: { name: string } }[];
+  tool_choice: unknown;
+  messages: { role: string; content?: string | null }[];
+  max_completion_tokens: number;
+  parallel_tool_calls: boolean;
+};
+
+function agentInterpreter(responses: unknown[], guard = new ModelRequestGuard()) {
+  const requests: RequestBody[] = [];
+  const sdk = new AzureOpenAI({
+    endpoint: config.AZURE_OPENAI_ENDPOINT, apiVersion: config.AZURE_OPENAI_API_VERSION,
+    apiKey: "synthetic-test-key", maxRetries: 0,
+    fetch: async (_url, init) => {
+      requests.push(JSON.parse(String(init?.body)) as RequestBody);
+      const response = responses[requests.length - 1] ?? { error: { message: "No scripted response left" } };
+      const status = requests.length <= responses.length ? 200 : 500;
+      return new Response(JSON.stringify(response), { status, headers: { "content-type": "application/json" } });
+    },
+  });
+  return { planner: new AzureReferralInterpreter(config, sdk, guard), requests };
+}
+
+function fakeTools() {
+  const calls: { tool: string; args: unknown }[] = [];
+  const tools: ReferralAgentTools = {
+    async identifyPatient(args) {
+      calls.push({ tool: "identify_patient", args });
+      return {
+        outcome: "found", firstName: "Pat",
+        schedulableReferrals: [{ option: 1, service: "physical_therapy", clinicName: "Demo Clinic", sourceHospital: "Demo Hospital" }],
+      };
+    },
+    async searchAvailability(preference) {
+      calls.push({ tool: "search_availability", args: preference });
+      return {
+        outcome: "ok", clinicName: "Demo Clinic", service: "physical_therapy",
+        slots: [{ option: 1, localTime: "Thursday at 9 AM" }],
+      };
+    },
+  };
+  return { tools, calls };
+}
+
 test("Azure routing uses a single bounded function decision, not model-generated spoken responses", async () => {
   const { planner, requests } = interpreter(completion(intent));
   assert.deepEqual(await planner.interpret(context), intent);
@@ -96,6 +155,84 @@ test("malformed, truncated, fabricated and unknown tool decisions are rejected",
     const { planner } = interpreter(response);
     await assert.rejects(planner.interpret(context));
   }
+});
+
+test("read-only observations feed a bounded agent loop that still ends with one structured intent", async () => {
+  const { tools, calls } = fakeTools();
+  const { planner, requests } = agentInterpreter([
+    toolCall("identify_patient", { patientNumber: 7, fullName: null }),
+    completion(intent),
+  ]);
+  assert.deepEqual(await planner.interpret(context, tools), intent);
+  assert.equal(requests.length, 2);
+  assert.deepEqual(calls, [{ tool: "identify_patient", args: { patientNumber: 7, fullName: null } }]);
+  const first = requests[0];
+  assert.ok(first);
+  assert.equal(first.tool_choice, "required");
+  assert.deepEqual(first.tools.map((tool) => tool.function.name).sort(),
+    ["identify_patient", "referral_intent", "search_availability"]);
+  const second = requests[1];
+  assert.ok(second);
+  const observation = second.messages.find((message) => message.role === "tool");
+  assert.ok(observation?.content?.includes('"outcome":"found"'));
+  for (const body of requests) {
+    assert.ok(body.max_completion_tokens > 0 && body.max_completion_tokens <= 256);
+    assert.equal(body.parallel_tool_calls, false);
+  }
+  // Without tools the interpreter stays a forced single-shot classifier.
+  const single = agentInterpreter([completion(intent)]);
+  assert.deepEqual(await single.planner.interpret(context), intent);
+  assert.equal(single.requests.length, 1);
+  assert.deepEqual(single.requests[0]?.tools.map((tool) => tool.function.name), ["referral_intent"]);
+  assert.deepEqual(single.requests[0]?.tool_choice, { type: "function", function: { name: "referral_intent" } });
+});
+
+test("the per-turn budget forces the final model call to the terminal intent", async () => {
+  const observations = Array.from({ length: MODEL_REQUEST_LIMITS.perTurn - 1 }, () =>
+    toolCall("search_availability", { date: null, period: null }));
+  const { tools, calls } = fakeTools();
+  const { planner, requests } = agentInterpreter([...observations, completion(intent)]);
+  assert.deepEqual(await planner.interpret(context, tools), intent);
+  assert.equal(requests.length, MODEL_REQUEST_LIMITS.perTurn);
+  assert.equal(calls.length, MODEL_REQUEST_LIMITS.perTurn - 1);
+  for (const body of requests.slice(0, -1)) assert.equal(body.tool_choice, "required");
+  assert.deepEqual(requests.at(-1)?.tool_choice, { type: "function", function: { name: "referral_intent" } });
+  // A model that keeps observing past the budget is rejected, never retried.
+  const defiant = agentInterpreter([...observations, toolCall("search_availability", { date: null, period: null })]);
+  await assert.rejects(defiant.planner.interpret(context, fakeTools().tools), /forced referral intent/);
+  assert.equal(defiant.requests.length, MODEL_REQUEST_LIMITS.perTurn);
+});
+
+test("invalid or unknown observation calls are rejected before any tool executes", async () => {
+  for (const response of [
+    toolCall("identify_patient", { patientNumber: null, fullName: null }),
+    toolCall("identify_patient", { patientNumber: 3, fullName: "Pat Doe" }),
+    toolCall("identify_patient", { patientNumber: 101, fullName: null }),
+    toolCall("identify_patient", { patientNumber: 3, fullName: null, extra: true }),
+    toolCall("search_availability", { date: "tomorrow", period: null }),
+    toolCall("search_availability", { date: null, period: "midnight" }),
+    toolCall("answer_faq", { query: "parking" }),
+  ]) {
+    const { tools, calls } = fakeTools();
+    const { planner } = agentInterpreter([response, completion(intent)]);
+    await assert.rejects(planner.interpret(context, tools));
+    assert.equal(calls.length, 0);
+  }
+});
+
+test("every loop call consumes the shared model request guard budget", async () => {
+  let now = 0;
+  const guard = new ModelRequestGuard(() => now);
+  for (let index = 0; index < MODEL_REQUEST_LIMITS.perMinute - 2; index += 1) await guard.run(async () => {});
+  const { tools } = fakeTools();
+  const { planner, requests } = agentInterpreter([
+    toolCall("search_availability", { date: null, period: null }),
+    toolCall("search_availability", { date: null, period: null }),
+    completion(intent),
+  ], guard);
+  await assert.rejects(planner.interpret(context, tools),
+    (error) => error instanceof ModelUsageLimitError && error.limit === "rate");
+  assert.equal(requests.length, 2);
 });
 
 test("Azure adapter accepts natural confirmation decisions with pending appointment context", async () => {
