@@ -8,6 +8,7 @@ import {
   referralIntentSchema, type ReferralAgentTools, type ReferralIntent, type ReferralInterpreter,
 } from "./referral-interpreter.ts";
 import { ModelUsageLimitError } from "./model-guard.ts";
+import { log } from "./logging.ts";
 import type { ReferralStore } from "./referral-store.ts";
 
 export type CallContext = { patient: string | null; clinicId: string | null; service: string | null };
@@ -345,8 +346,13 @@ export class ReferralFrontdesk implements VoiceHandler {
 
   // Phase-1 observation tools for the agent loop: they read the store but must
   // never mutate the session or stored records. The deterministic intent
-  // handling in respond() remains the only writer.
+  // handling in respond() remains the only writer. Each observation is logged
+  // by tool name and outcome only; speech and arguments are never logged.
   private agentTools(session: Session, now: number): ReferralAgentTools {
+    const observed = <T extends { outcome: string }>(tool: "identify_patient" | "search_availability", result: T): T => {
+      log("info", "agent_tool_observed", { tool, outcome: result.outcome });
+      return result;
+    };
     return {
       identifyPatient: async (args) => {
         let patient: Patient | null = null;
@@ -354,12 +360,12 @@ export class ReferralFrontdesk implements VoiceHandler {
           patient = await this.store.patient(`patient_${String(args.patientNumber).padStart(3, "0")}`);
         } else if (args.fullName !== null) {
           const fullName = normalizePatientFullName(args.fullName);
-          if (!fullName) return { outcome: "not_found" };
+          if (!fullName) return observed("identify_patient", { outcome: "not_found" as const });
           const matches = await this.store.patientsByFullName(fullName);
-          if (matches.length > 1) return { outcome: "ambiguous" };
+          if (matches.length > 1) return observed("identify_patient", { outcome: "ambiguous" as const });
           patient = matches[0] ?? null;
         }
-        if (!patient) return { outcome: "not_found" };
+        if (!patient) return observed("identify_patient", { outcome: "not_found" as const });
         const schedulableReferrals = await Promise.all(patient.referrals.filter(isSchedulableReferral)
           .map(async (referral, index) => ({
             option: index + 1,
@@ -367,31 +373,33 @@ export class ReferralFrontdesk implements VoiceHandler {
             clinicName: (await this.store.clinic(referral.destination_clinic_id)).name,
             sourceHospital: referral.source_hospital,
           })));
-        return {
-          outcome: "found",
+        return observed("identify_patient", {
+          outcome: "found" as const,
           firstName: patient.first_name.trim().replace(/^Demo\s+(?=\S)/i, ""),
           schedulableReferrals,
-        };
+        });
       },
       searchAvailability: async (preference) => {
-        if (!session.patientId || !session.selectedReferralId) return { outcome: "no_referral_selected" };
+        if (!session.patientId || !session.selectedReferralId) {
+          return observed("search_availability", { outcome: "no_referral_selected" as const });
+        }
         const patient = await this.store.patient(session.patientId);
         const referral = patient?.referrals.find((item) =>
           item.referral_id === session.selectedReferralId && isSchedulableReferral(item));
-        if (!referral) return { outcome: "no_referral_selected" };
+        if (!referral) return observed("search_availability", { outcome: "no_referral_selected" as const });
         let windows: AvailabilityWindow[];
         try {
           windows = availabilityWindows(preference, now);
         } catch (error) {
           if (!(error instanceof RangeError)) throw error;
-          return { outcome: "date_out_of_range" };
+          return observed("search_availability", { outcome: "date_out_of_range" as const });
         }
         const clinic = await this.store.clinic(referral.destination_clinic_id);
         const slots = await this.store.availability(clinic.id, referral.service, now, windows);
-        return {
-          outcome: "ok", clinicName: clinic.name, service: referral.service,
+        return observed("search_availability", {
+          outcome: "ok" as const, clinicName: clinic.name, service: referral.service,
           slots: slots.map((slot, index) => ({ option: index + 1, localTime: this.describeSlot(slot) })),
-        };
+        });
       },
     };
   }

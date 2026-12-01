@@ -170,6 +170,12 @@ Each phase is independently shippable and reversible.
    `switch` remains the only writer. The `answer_faq` tool is deferred: it
    belongs to the basic FAQ flow (`MODE=demo|cloud`), which has no agent loop
    yet. Without an interpreter configured the flow is unchanged.
+   `MODE=referrals-demo` is the synthetic showcase: an in-memory referral
+   store seeded from the demo-data generators plus `DemoReferralAgent`, the
+   scripted LLM-free tool-sequence player that drives the same observation
+   tools deterministically, with each observation logged as
+   `agent_tool_observed`. The monitor works against the in-memory store
+   exactly as it does against Cosmos.
 2. **Model-proposed bookings.** Add `propose_booking` behind the deterministic
    confirmation gate described in §2.2.
 3. **Model-phrased replies.** Introduce the gated `speak` tool, ideally

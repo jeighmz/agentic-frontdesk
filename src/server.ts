@@ -5,8 +5,10 @@ import { AzurePlanner, CosmosStore, DemoKnowledge, DemoPlanner, ElasticKnowledge
 import { readConfig } from "./config.ts";
 import { Frontdesk } from "./frontdesk.ts";
 import { CosmosReferralStore } from "./referral-store.ts";
+import { MemoryReferralStore, seededMemoryReferralStore } from "./memory-referral-store.ts";
 import { ReferralFrontdesk } from "./referral-frontdesk.ts";
 import { AzureReferralInterpreter } from "./referral-interpreter.ts";
+import { DemoReferralAgent } from "./referral-demo-agent.ts";
 import { CallMonitor, cacheSlots, createMonitorRouter, type CallContext, type SlotsView } from "./monitor.ts";
 import type { Config } from "./config.ts";
 import type { VoiceHandler } from "./domain.ts";
@@ -19,15 +21,24 @@ type Services = {
 };
 
 async function initialize(config: Config): Promise<Services> {
-  if (config.MODE === "referrals") {
-    const interpreter = config.referrals.openai ? new AzureReferralInterpreter(config.referrals.openai) : undefined;
-    const store = new CosmosReferralStore(config.referrals.COSMOS_ENDPOINT);
-    try {
-      await store.checkContainers();
-    } catch (error) {
-      store.close();
-      throw error;
+  if (config.MODE === "referrals" || config.MODE === "referrals-demo") {
+    let store: CosmosReferralStore | MemoryReferralStore;
+    if (config.MODE === "referrals") {
+      const cosmos = new CosmosReferralStore(config.referrals.COSMOS_ENDPOINT);
+      try {
+        await cosmos.checkContainers();
+      } catch (error) {
+        cosmos.close();
+        throw error;
+      }
+      store = cosmos;
+    } else {
+      store = seededMemoryReferralStore();
     }
+    // The showcase mode always runs the agent loop: the Azure interpreter when
+    // configured, otherwise the deterministic LLM-free demo agent.
+    const interpreter = config.referrals.openai ? new AzureReferralInterpreter(config.referrals.openai)
+      : config.MODE === "referrals-demo" ? new DemoReferralAgent() : undefined;
     let clinicNames: { at: number; names: Map<string, string> } | null = null;
     const slots: SlotsView = async () => {
       const now = Date.now();
@@ -46,7 +57,9 @@ async function initialize(config: Config): Promise<Services> {
     return {
       frontdesk: referralFrontdesk, slots: cacheSlots(slots),
       contextOf: (callId) => referralFrontdesk.context(callId),
-      close: async () => store.close(),
+      close: async () => {
+        if (store instanceof CosmosReferralStore) store.close();
+      },
     };
   }
   const store = config.MODE === "cloud" ? new CosmosStore(config.cloud) : new MemoryStore();
@@ -87,7 +100,8 @@ relay?.attach(server);
 server.listen(config.PORT, () => {
   console.log(JSON.stringify({
     event: "listening", port: config.PORT, mode: config.MODE, syntheticDataOnly: true,
-    referralAIEnabled: config.MODE === "referrals" && config.referrals.REFERRAL_AI_ENABLED,
+    referralAIEnabled: (config.MODE === "referrals" || config.MODE === "referrals-demo")
+      && config.referrals.REFERRAL_AI_ENABLED,
     voiceTransport: config.VOICE_TRANSPORT,
     monitorEnabled: Boolean(monitor),
     ...(relay ? { relayLimits: RELAY_LIMITS } : {}),

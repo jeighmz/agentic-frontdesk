@@ -2,7 +2,7 @@ import { z } from "zod";
 
 const httpsUrl = z.url().refine((value) => new URL(value).protocol === "https:", "HTTPS is required");
 const shared = z.object({
-  MODE: z.enum(["demo", "cloud", "referrals"]).default("demo"),
+  MODE: z.enum(["demo", "cloud", "referrals", "referrals-demo"]).default("demo"),
   PORT: z.coerce.number().int().min(1).max(65535).default(3000),
   PUBLIC_BASE_URL: httpsUrl.refine(
     (value) => {
@@ -48,19 +48,24 @@ const cloud = azureOpenAI.extend({
 
 export function readConfig(env: NodeJS.ProcessEnv) {
   const base = shared.parse(env);
+  const referralAI = z.object({
+    REFERRAL_AI_ENABLED: z.enum(["true", "false"]).default("false").transform((value) => value === "true"),
+  });
+  const referralOpenAI = (enabled: boolean) => enabled ? azureOpenAI.extend({
+    AZURE_OPENAI_API_VERSION: z.string().min(1).default("2024-10-21"),
+  }).parse(env) : null;
   if (base.MODE === "referrals") {
-    const referrals = z.object({
-      COSMOS_ENDPOINT: httpsUrl,
-      REFERRAL_AI_ENABLED: z.enum(["true", "false"]).default("false").transform((value) => value === "true"),
-    }).parse(env);
+    const referrals = referralAI.extend({ COSMOS_ENDPOINT: httpsUrl }).parse(env);
     return {
       ...base, MODE: "referrals" as const,
-      referrals: {
-        ...referrals,
-        openai: referrals.REFERRAL_AI_ENABLED ? azureOpenAI.extend({
-          AZURE_OPENAI_API_VERSION: z.string().min(1).default("2024-10-21"),
-        }).parse(env) : null,
-      },
+      referrals: { ...referrals, openai: referralOpenAI(referrals.REFERRAL_AI_ENABLED) },
+    };
+  }
+  if (base.MODE === "referrals-demo") {
+    const referrals = referralAI.parse(env);
+    return {
+      ...base, MODE: "referrals-demo" as const,
+      referrals: { ...referrals, openai: referralOpenAI(referrals.REFERRAL_AI_ENABLED) },
     };
   }
   return base.MODE === "cloud"

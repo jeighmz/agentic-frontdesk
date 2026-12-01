@@ -14,10 +14,11 @@ type Event =
   | "llm_request_blocked"
   | "relay_call_rejected" | "relay_session_started" | "relay_session_ended"
   | "relay_session_failed" | "relay_input_rejected" | "relay_handoff_ended"
-  | "monitor_request_rejected" | "monitor_slots_failed";
+  | "monitor_request_rejected" | "monitor_slots_failed"
+  | "agent_tool_observed";
 type Details = {
   operation?: Operation;
-  mode?: "demo" | "cloud" | "referrals";
+  mode?: "demo" | "cloud" | "referrals" | "referrals-demo";
   route?: "voice" | "handoff" | "other";
   method?: "POST" | "other";
   statusCode?: number;
@@ -30,6 +31,8 @@ type Details = {
   limit?: "process" | "rate" | "concurrency";
   requestsUsed?: number;
   requestsRemaining?: number;
+  tool?: "identify_patient" | "search_availability";
+  outcome?: string;
   error?: ReturnType<typeof errorDetails>;
 };
 
