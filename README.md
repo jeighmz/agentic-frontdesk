@@ -179,6 +179,10 @@ npm run build
 npm start
 ```
 
+`npm start` loads `.env` if present; environment variables supplied by the
+hosting platform take precedence. On Render, set the required variables in the
+service's environment settings and use `npm start` as the start command.
+
 ## Seed referral demo data into Cosmos DB
 
 The standalone TypeScript seeder targets the existing `hospital-network-db`

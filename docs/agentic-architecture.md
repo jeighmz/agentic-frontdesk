@@ -1,6 +1,7 @@
 # From intent routing to an agentic front desk
 
-Status: **proposal** — nothing in this document is implemented yet.
+Status: **phase 1 implemented** for the referral flow (see §4); later phases
+remain proposals.
 
 This document assesses where the current architecture sits on the
 assistant-vs-agent spectrum and specifies the refactor that would make the
@@ -157,10 +158,18 @@ only relocated:
 
 Each phase is independently shippable and reversible.
 
-1. **Read-only agency.** The model loops over `identify_patient`,
-   `search_availability` and `answer_faq` only; all replies stay templated;
-   writes keep today's path. Low risk; proves the loop, the guard changes and
-   the latency budget.
+1. **Read-only agency.** ✅ Implemented for the referral flow. The model loops
+   inside `AzureReferralInterpreter` over the read-only tools
+   `identify_patient` and `search_availability` (`tool_choice: "required"`,
+   one call at a time), observes their structured results, and must terminate
+   with a `referral_intent` call — the final allowed call is forced to it. The
+   per-turn budget lives in `MODEL_REQUEST_LIMITS.perTurn`, and every loop
+   call consumes the shared request guard. `ReferralFrontdesk` supplies the
+   tools as session-scoped, store-backed observers that never mutate session
+   or stored records; all replies stay templated and the deterministic intent
+   `switch` remains the only writer. The `answer_faq` tool is deferred: it
+   belongs to the basic FAQ flow (`MODE=demo|cloud`), which has no agent loop
+   yet. Without an interpreter configured the flow is unchanged.
 2. **Model-proposed bookings.** Add `propose_booking` behind the deterministic
    confirmation gate described in §2.2.
 3. **Model-phrased replies.** Introduce the gated `speak` tool, ideally

@@ -19,7 +19,9 @@ import { generateClinics, generatePatients } from "../src/scripts/demo-data.ts";
 import { insertMissingSlots } from "../src/scripts/seed-availability.ts";
 import { normalizePatientFullName, type Patient } from "../src/referral-models.ts";
 import { memoryBookingDocuments } from "./test-support/booking-documents.ts";
-import type { ReferralInterpreter } from "../src/referral-interpreter.ts";
+import type {
+  IdentifyPatientResult, ReferralInterpreter, SearchAvailabilityResult,
+} from "../src/referral-interpreter.ts";
 
 const asOf = "2026-11-18T23:00:00.000Z";
 const now = Date.parse(asOf);
@@ -405,6 +407,60 @@ test("AI full-name identification retains exact lookup and explicit referral sel
   const selected = await f.handler.handle("call", 2, "The second referral please");
   assert.match(selected.reply.message, /from Demo Other Hospital/);
   assert.match(selected.reply.message, /Option 1/);
+});
+
+test("interpreter observation tools are read-only, session-scoped and expose only server-issued data", async () => {
+  const f = fixture();
+  const original = structuredClone(f.records.get(f.patient.id));
+  const observed: (IdentifyPatientResult | SearchAvailabilityResult)[] = [];
+  const interpreter: ReferralInterpreter = {
+    async interpret(context, tools) {
+      assert.ok(tools);
+      if (!context.patientSelected) {
+        observed.push(await tools.identifyPatient({
+          patientNumber: null, fullName: `${f.patient.first_name} ${f.patient.last_name}`,
+        }));
+        observed.push(await tools.identifyPatient({ patientNumber: 99, fullName: null }));
+        observed.push(await tools.searchAvailability({ date: null, period: null }));
+      } else {
+        observed.push(await tools.searchAvailability({ date: "2027-06-01", period: null }));
+        observed.push(await tools.searchAvailability({ date: null, period: null }));
+      }
+      return { action: "clarify" };
+    },
+  };
+  const handler = new ReferralFrontdesk(f.store, () => now, interpreter);
+  await handler.handle("call", 0, "");
+  const beforeSelection = await handler.handle("call", 1, "I need to arrange my referral");
+  assert.match(beforeSelection.reply.message, /one request at a time/);
+  assert.deepEqual(observed[0], {
+    outcome: "found",
+    firstName: f.patient.first_name.trim().replace(/^Demo\s+(?=\S)/i, ""),
+    schedulableReferrals: [{
+      option: 1, service: f.referral.service, clinicName: f.clinic.name, sourceHospital: f.referral.source_hospital,
+    }],
+  });
+  assert.deepEqual(observed[1], { outcome: "not_found" });
+  assert.deepEqual(observed[2], { outcome: "no_referral_selected" });
+  // Observing a patient must not select one.
+  assert.match((await handler.handle("call", 2, "availability")).reply.message, /Say a demo patient number/);
+  assert.match((await handler.handle("call", 3, f.patient.id)).reply.message, /^Welcome, /);
+  const afterSelection = await handler.handle("call", 4, "Hmm, I am not sure yet");
+  assert.match(afterSelection.reply.message, /one request at a time/);
+  assert.deepEqual(observed[3], { outcome: "date_out_of_range" });
+  const open = observed[4];
+  assert.ok(open && open.outcome === "ok" && "slots" in open);
+  assert.equal(open.clinicName, f.clinic.name);
+  assert.equal(open.service, f.referral.service);
+  assert.ok(open.slots.length >= 1 && open.slots.length <= 3);
+  // Observation searches never persist a preference or touch patient records.
+  const refreshed = await handler.handle("call", 5, "availability");
+  assert.match(refreshed.reply.message, /Option 1/);
+  assert.doesNotMatch(refreshed.reply.message, /requested/);
+  assert.deepEqual(f.records.get(f.patient.id), original);
+  for (const privateField of [f.patient.id, f.patient.phone, f.patient.email, f.referral.reason]) {
+    assert.ok(!JSON.stringify(observed).includes(privateField));
+  }
 });
 
 test("invalid or expired date preferences clear offered choices with an explicit refresh prompt", async () => {
