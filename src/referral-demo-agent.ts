@@ -28,10 +28,11 @@ function preferenceFrom(speech: string, context: ReferralContext): AvailabilityP
 /**
  * Deterministic, LLM-free agent for the synthetic showcase (MODE=referrals-demo).
  * It plays the same role as the Azure interpreter — observe through the
- * read-only tools, then commit to exactly one structured intent — so the
- * agentic loop, tool traces and deterministic authorization path can be
- * demonstrated and tested without any model calls. Phrasing support is
- * intentionally modest; unknown speech ends in clarify, never a guess.
+ * read-only tools, stage slot choices through propose_booking, then commit to
+ * exactly one structured intent — so the agentic loop, tool traces and the
+ * deterministic confirmation gate can be demonstrated and tested without any
+ * model calls. Phrasing support is intentionally modest; unknown speech ends
+ * in clarify, never a guess.
  */
 export class DemoReferralAgent implements ReferralInterpreter {
   async interpret(context: ReferralContext, tools?: ReferralAgentTools): Promise<ReferralIntent> {
@@ -58,9 +59,13 @@ export class DemoReferralAgent implements ReferralInterpreter {
       const choice = ordinal ? { first: 1, second: 2, third: 3 }[ordinal]
         : numbered ? smallNumbers[numbered] ?? Number(numbered) : null;
       if (choice) {
-        return choice >= 1 && choice <= context.slots.length
-          ? { action: "choose_slot", choice }
-          : { action: "clarify" };
+        const slot = choice >= 1 ? context.slots[choice - 1] : undefined;
+        if (!slot) return { action: "clarify" };
+        // Phase 2: propose the chosen server-issued slot through the tool belt.
+        // The server stages the pending booking and reads the confirmation
+        // prompt; booking still requires the caller's deterministic "yes".
+        const proposal = await tools.proposeBooking({ slotId: slot.slotId });
+        return proposal.outcome === "proposed" ? { action: "booking_proposed" } : { action: "clarify" };
       }
     }
     const spokenNumber = /\bpatient (?:number )?(\d{1,3}|one|two|three|four|five|six|seven|eight|nine|ten)\b/.exec(speech)?.[1];

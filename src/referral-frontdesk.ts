@@ -206,6 +206,12 @@ export class ReferralFrontdesk implements VoiceHandler {
         case "confirm_booking":
         case "decline_booking":
           return say("There is no appointment awaiting confirmation. Choose an offered option first, for example book option one.");
+        case "booking_proposed":
+          // The propose_booking tool staged session.pending during the agent
+          // loop. The server speaks the confirmation prompt itself and the
+          // deterministic yes/no gate above owns the next utterance.
+          if (session.pending) return say(this.confirmation(session.pending));
+          return say("There is no appointment awaiting confirmation. Choose an offered option first, for example book option one.");
         case "patient_number":
           speech = `patient ${intent.patientNumber}`;
           break;
@@ -316,8 +322,11 @@ export class ReferralFrontdesk implements VoiceHandler {
     return say("I will try to connect you to staff. For an emergency, call your local emergency number.", true);
   }
 
-  // Interpretation is read-only, so a failed or invalid model response can
-  // safely become a reprompt. Model-guard limits stay terminal by design.
+  // Interpretation never writes to the store — at most propose_booking stages
+  // a session-only PendingBooking — so a failed or invalid model response can
+  // safely become a reprompt; a staged proposal simply lands on the
+  // deterministic confirmation gate next turn. Model-guard limits stay
+  // terminal by design.
   private async tryInterpret(session: Session, speech: string, now: number): Promise<ReferralIntent | null> {
     try {
       return await this.interpret(session, speech, now);
@@ -340,19 +349,29 @@ export class ReferralFrontdesk implements VoiceHandler {
       pendingConfirmation: session.pending ? {
         localTime: this.describeSlot(session.pending.slot), submitted: session.pending.submitted,
       } : null,
-      slots: session.offered?.slots.map((slot, index) => ({ option: index + 1, localTime: this.describeSlot(slot) })) ?? [],
+      slots: session.offered?.slots.map((slot, index) => ({ option: index + 1, slotId: slot.id, localTime: this.describeSlot(slot) })) ?? [],
     }, this.agentTools(session, now)));
   }
 
-  // Phase-1 observation tools for the agent loop: they read the store but must
-  // never mutate the session or stored records. The deterministic intent
-  // handling in respond() remains the only writer. Each observation is logged
-  // by tool name and outcome only; speech and arguments are never logged.
+  // Agent-loop tools. identify_patient and search_availability are phase-1
+  // read-only observers. propose_booking is the phase-2 proposal tool: the only
+  // session writer in the belt, it stages at most one PendingBooking and never
+  // touches the store — ReferralStore.book still requires the caller's verified
+  // "yes" through the deterministic confirmation gate in respond(). Proposals
+  // accept only slot ids the server issued during this call (the offered slots
+  // or a search_availability observation), so invented ids are structurally
+  // inert. Each call is logged by tool name and outcome only; speech and
+  // arguments are never logged.
   private agentTools(session: Session, now: number): ReferralAgentTools {
-    const observed = <T extends { outcome: string }>(tool: "identify_patient" | "search_availability", result: T): T => {
+    const observed = <T extends { outcome: string }>(tool: "identify_patient" | "search_availability" | "propose_booking", result: T): T => {
       log("info", "agent_tool_observed", { tool, outcome: result.outcome });
       return result;
     };
+    // Slot ids the model may propose: server-issued within this call only.
+    const knownSlots = new Map<string, { slot: AppointmentSlot; clinicName: string }>();
+    if (session.offered && session.offered.referralId === session.selectedReferralId) {
+      for (const slot of session.offered.slots) knownSlots.set(slot.id, { slot, clinicName: session.offered.clinicName });
+    }
     return {
       identifyPatient: async (args) => {
         let patient: Patient | null = null;
@@ -396,9 +415,35 @@ export class ReferralFrontdesk implements VoiceHandler {
         }
         const clinic = await this.store.clinic(referral.destination_clinic_id);
         const slots = await this.store.availability(clinic.id, referral.service, now, windows);
+        for (const slot of slots) knownSlots.set(slot.id, { slot, clinicName: clinic.name });
         return observed("search_availability", {
           outcome: "ok" as const, clinicName: clinic.name, service: referral.service,
-          slots: slots.map((slot, index) => ({ option: index + 1, localTime: this.describeSlot(slot) })),
+          slots: slots.map((slot, index) => ({ option: index + 1, slotId: slot.id, localTime: this.describeSlot(slot) })),
+        });
+      },
+      proposeBooking: async ({ slotId }) => {
+        if (session.pending) return observed("propose_booking", { outcome: "confirmation_pending" as const });
+        if (!session.patientId || !session.selectedReferralId) {
+          return observed("propose_booking", { outcome: "no_referral_selected" as const });
+        }
+        const known = knownSlots.get(slotId);
+        if (!known) return observed("propose_booking", { outcome: "unknown_slot" as const });
+        const patient = await this.store.patient(session.patientId);
+        const referral = patient?.referrals.find((item) =>
+          item.referral_id === session.selectedReferralId && isSchedulableReferral(item));
+        if (!referral || referral.destination_clinic_id !== known.slot.clinic_id || referral.service !== known.slot.service) {
+          return observed("propose_booking", { outcome: "no_referral_selected" as const });
+        }
+        session.pending = {
+          request: {
+            bookingId: randomUUID(), patientId: session.patientId, referralId: session.selectedReferralId,
+            clinicId: known.slot.clinic_id, slotId: known.slot.id,
+          },
+          slot: known.slot, clinicName: known.clinicName, submitted: false,
+        };
+        return observed("propose_booking", {
+          outcome: "proposed" as const, clinicName: known.clinicName,
+          service: known.slot.service, localTime: this.describeSlot(known.slot),
         });
       },
     };

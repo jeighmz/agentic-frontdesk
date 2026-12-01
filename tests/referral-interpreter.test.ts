@@ -3,7 +3,7 @@ import { afterEach, beforeEach, mock, test } from "node:test";
 import { AzureOpenAI } from "openai";
 import { readConfig } from "../src/config.ts";
 import {
-  AzureReferralInterpreter, type ReferralAgentTools, type ReferralContext, type ReferralIntent,
+  AzureReferralInterpreter, type ProposeBookingResult, type ReferralAgentTools, type ReferralContext, type ReferralIntent,
 } from "../src/referral-interpreter.ts";
 import { AzurePlanner } from "../src/adapters.ts";
 import { MODEL_REQUEST_LIMITS, ModelRequestGuard, ModelUsageLimitError } from "../src/model-guard.ts";
@@ -34,7 +34,10 @@ const context: ReferralContext = {
   patientSelected: true, referralSelected: true, referralCount: 1,
   preference: { date: null, period: null },
   pendingConfirmation: null,
-  slots: [{ option: 1, localTime: "Thursday at 9 AM" }, { option: 2, localTime: "Thursday at 9:30 AM" }],
+  slots: [
+    { option: 1, slotId: "slot_demo_0900", localTime: "Thursday at 9 AM" },
+    { option: 2, slotId: "slot_demo_0930", localTime: "Thursday at 9:30 AM" },
+  ],
 };
 const intent: ReferralIntent = {
   action: "choose_slot", choice: 2,
@@ -105,7 +108,9 @@ function agentInterpreter(responses: unknown[], guard = new ModelRequestGuard())
   return { planner: new AzureReferralInterpreter(config, sdk, guard), requests };
 }
 
-function fakeTools() {
+function fakeTools(proposal: ProposeBookingResult = {
+  outcome: "proposed", clinicName: "Demo Clinic", service: "physical_therapy", localTime: "Thursday at 9 AM",
+}) {
   const calls: { tool: string; args: unknown }[] = [];
   const tools: ReferralAgentTools = {
     async identifyPatient(args) {
@@ -119,8 +124,12 @@ function fakeTools() {
       calls.push({ tool: "search_availability", args: preference });
       return {
         outcome: "ok", clinicName: "Demo Clinic", service: "physical_therapy",
-        slots: [{ option: 1, localTime: "Thursday at 9 AM" }],
+        slots: [{ option: 1, slotId: "slot_demo_0900", localTime: "Thursday at 9 AM" }],
       };
+    },
+    async proposeBooking(args) {
+      calls.push({ tool: "propose_booking", args });
+      return proposal;
     },
   };
   return { tools, calls };
@@ -170,7 +179,7 @@ test("read-only observations feed a bounded agent loop that still ends with one 
   assert.ok(first);
   assert.equal(first.tool_choice, "required");
   assert.deepEqual(first.tools.map((tool) => tool.function.name).sort(),
-    ["identify_patient", "referral_intent", "search_availability"]);
+    ["identify_patient", "propose_booking", "referral_intent", "search_availability"]);
   const second = requests[1];
   assert.ok(second);
   const observation = second.messages.find((message) => message.role === "tool");
@@ -203,6 +212,30 @@ test("the per-turn budget forces the final model call to the terminal intent", a
   assert.equal(defiant.requests.length, MODEL_REQUEST_LIMITS.perTurn);
 });
 
+test("a successful proposal ends the agent loop at once with a server-synthesized outcome", async () => {
+  const { tools, calls } = fakeTools();
+  const { planner, requests } = agentInterpreter([
+    toolCall("propose_booking", { slotId: "slot_demo_0930" }),
+  ]);
+  assert.deepEqual(await planner.interpret(context, tools), { action: "booking_proposed" });
+  // The loop exits on the staged proposal: no further model call observes it.
+  assert.equal(requests.length, 1);
+  assert.deepEqual(calls, [{ tool: "propose_booking", args: { slotId: "slot_demo_0930" } }]);
+  // A failed proposal is just an observation; the loop continues to an intent.
+  const declined = fakeTools({ outcome: "unknown_slot" });
+  const retry = agentInterpreter([
+    toolCall("propose_booking", { slotId: "slot_invented" }),
+    completion(intent),
+  ]);
+  assert.deepEqual(await retry.planner.interpret(context, declined.tools), intent);
+  assert.equal(retry.requests.length, 2);
+  const observation = retry.requests[1]?.messages.find((message) => message.role === "tool");
+  assert.ok(observation?.content?.includes('"outcome":"unknown_slot"'));
+  // The model can never claim booking_proposed itself through referral_intent.
+  const forged = interpreter(completion({ action: "booking_proposed" }));
+  await assert.rejects(forged.planner.interpret(context, fakeTools().tools));
+});
+
 test("invalid or unknown observation calls are rejected before any tool executes", async () => {
   for (const response of [
     toolCall("identify_patient", { patientNumber: null, fullName: null }),
@@ -211,6 +244,9 @@ test("invalid or unknown observation calls are rejected before any tool executes
     toolCall("identify_patient", { patientNumber: 3, fullName: null, extra: true }),
     toolCall("search_availability", { date: "tomorrow", period: null }),
     toolCall("search_availability", { date: null, period: "midnight" }),
+    toolCall("propose_booking", { slotId: "" }),
+    toolCall("propose_booking", {}),
+    toolCall("propose_booking", { slotId: "slot_demo_0900", extra: true }),
     toolCall("answer_faq", { query: "parking" }),
   ]) {
     const { tools, calls } = fakeTools();

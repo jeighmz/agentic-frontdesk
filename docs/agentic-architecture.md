@@ -1,6 +1,6 @@
 # From intent routing to an agentic front desk
 
-Status: **phase 1 implemented** for the referral flow (see §4); later phases
+Status: **phases 1–2 implemented** for the referral flow (see §4); later phases
 remain proposals.
 
 This document assesses where the current architecture sits on the
@@ -176,7 +176,23 @@ Each phase is independently shippable and reversible.
    tools deterministically, with each observation logged as
    `agent_tool_observed`. The monitor works against the in-memory store
    exactly as it does against Cosmos.
-2. **Model-proposed bookings.** Add `propose_booking` behind the deterministic
-   confirmation gate described in §2.2.
+2. **Model-proposed bookings.** ✅ Implemented. The agent loop gains
+   `propose_booking({ slotId })`, the belt's only session writer: it stages at
+   most one `PendingBooking` (fresh `bookingId`, `submitted: false`) and never
+   touches the store. A proposal is accepted only for a `slotId` the server
+   itself issued during that call — the offered context slots or a
+   `search_availability` observation — so invented identifiers are
+   structurally inert (`unknown_slot`), and it re-validates at call time that
+   the selected referral is still schedulable and matches the slot's clinic
+   and service. While a confirmation is pending, further proposals are
+   refused (`confirmation_pending`). On success the server exits the loop
+   immediately with the `booking_proposed` outcome — synthesized by the
+   interpreter, structurally impossible for the model to claim through
+   `referral_intent` — and speaks the confirmation prompt itself; the next
+   utterance is owned by the existing deterministic yes/no gate, so only the
+   caller's verified "yes" on the raw transcript triggers
+   `ReferralStore.book`, exactly as §2.2 requires. `DemoReferralAgent`
+   showcases the same path LLM-free: slot choices are staged through
+   `propose_booking` and logged as `agent_tool_observed`.
 3. **Model-phrased replies.** Introduce the gated `speak` tool, ideally
    together with moving voice transport to ConversationRelay.
