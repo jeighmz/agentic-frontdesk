@@ -1,0 +1,167 @@
+# From intent routing to an agentic front desk
+
+Status: **proposal** — nothing in this document is implemented yet.
+
+This document assesses where the current architecture sits on the
+assistant-vs-agent spectrum and specifies the refactor that would make the
+system agentic while keeping every safety invariant the current design
+provides.
+
+## 1. Where the current architecture sits
+
+As implemented today, the system is an **LLM-powered intent router** (an
+NLU-backed IVR), not an agent:
+
+- Exactly **one model call per caller utterance**. Both
+  [`AzurePlanner.decide`](../src/adapters.ts) and
+  [`AzureReferralInterpreter.interpret`](../src/referral-interpreter.ts) force a
+  single function call (`tool_choice` pinned, `parallel_tool_calls: false`).
+  The model never chooses *whether* or *which* tool to call.
+- The model **never observes tool results**. Its output is parsed with Zod and
+  consumed by server code; there is no observe → think → act loop.
+- **Control flow is a deterministic server state machine.** The referral flow
+  dispatches the classified intent through a hard-coded `switch` in
+  [`ReferralFrontdesk.respond`](../src/referral-frontdesk.ts), and booking
+  confirmation is matched by regex against the raw transcript before the model
+  is consulted at all.
+- Every sentence the caller hears is a **canned server string**; the model
+  phrases nothing.
+- [`ModelRequestGuard`](../src/model-guard.ts) structurally assumes the
+  one-call-per-turn shape (no concurrency, 10 requests/minute).
+
+| | Today (intent router) | Target (agentic) |
+|---|---|---|
+| Tool selection | Forced single function | Model picks among tools |
+| Loop | 1 call per utterance | Model observes results, iterates |
+| Control flow | Server `switch` state machine | Model-driven plan toward a goal |
+| Replies | Server-templated strings | Model-phrased, gated |
+| State/goals | Server-owned | Model reasons over goal state |
+
+This shape is deliberate and safe. The refactor's job is to hand *sequencing*
+to the model without handing it *authority*.
+
+## 2. Target architecture
+
+The core inversion: the model owns sequencing **within a turn**; the server
+shrinks to a set of validated tools plus non-negotiable gates.
+
+```text
+Caller utterance
+  -> hard pre-gates (unchanged, deterministic):
+       staff/emergency regex -> handoff
+       turn >= 20 -> handoff
+       Twilio replay / stale turn -> cached reply, no writes
+  -> agent loop (new, max ~4 model calls per turn):
+       model + tool belt (tool_choice: "auto")
+       -> tool call -> Zod-validate args -> execute against server state
+       -> append structured result -> model again
+       -> loop ends when the model returns a spoken reply
+          (budget exhausted -> templated clarify or handoff)
+  -> reply gate (deterministic):
+       length cap; IDs, numbers and clinic facts must appear in tool results;
+       FAQ answers must cite a retrieved passage
+  -> TwiML / ConversationRelay
+```
+
+### 2.1 Tool belt
+
+The `switch` cases in
+[`ReferralFrontdesk.respond`](../src/referral-frontdesk.ts) map almost 1:1 onto
+tools. The logic already exists; it moves from "server dispatches on a
+classified intent" to "model invokes, server validates".
+
+| Tool | Backed by (existing code) | Writes |
+|---|---|---|
+| `identify_patient({ patientNumber?, fullName? })` | `ReferralStore.patient` / `patientsByFullName`, ambiguity check | session only |
+| `select_referral({ referralId })` | `isSchedulableReferral` revalidation | session only |
+| `search_availability({ date?, period? })` | [`availabilityWindows`](../src/availability.ts) + `ReferralStore.availability`, ≤ 3 slots | none |
+| `propose_booking({ slotId })` | builds a `PendingBooking` with a fresh `bookingId` | session only |
+| `answer_faq({ query })` | `Knowledge.search`, returns passages with source titles | none |
+| `transfer_to_staff({ reason })` | existing handoff path | terminal |
+| `speak({ message })` (or final text) | ends the loop | terminal |
+
+Required tool properties:
+
+- Every tool **re-validates against server state** at call time (slot still
+  available, referral still schedulable, patient unambiguous) and returns a
+  structured result the model must observe. The model cannot assume success.
+- Tool results only ever contain identifiers the server issued. "Never invent
+  IDs" becomes enforceable by the reply gate instead of merely prompted.
+- Tool argument schemas reuse the existing Zod schemas
+  (`availabilityPreferenceSchema`, patient/referral ID formats).
+
+### 2.2 What stays deterministic (the authorization layer)
+
+These invariants are why the current design is safe. They survive unchanged,
+only relocated:
+
+- **Booking confirmation is not a tool.** When `propose_booking` succeeds, the
+  server exits the agent loop and speaks the confirmation prompt itself. The
+  *next* utterance is handled by the existing deterministic yes/no gate (with
+  the interpreter fallback for free-form answers). The model can propose; only
+  the caller's verified "yes" on the raw transcript triggers
+  `ReferralStore.book`. This eliminates prompt-injected confirmation
+  structurally — stronger than today's prompt-level rule in
+  [`referral-interpreter.ts`](../src/referral-interpreter.ts).
+- **Idempotency and atomicity**: `bookingId` plus ETag-conditional writes in
+  [`booking.ts`](../src/booking.ts) and the stores, the `submitted` retry
+  semantics after an uncertain write, and the Twilio replay cache in
+  `handle()` are untouched.
+- **Pre-gates**: the emergency/staff regex, 30-minute session expiry, call
+  capacity cap, and 20-turn cap all run *before* any model call.
+- **Grounded facts**: the model still cannot generate hospital facts. FAQ
+  content comes exclusively from retrieved, approved passages, enforced by the
+  reply gate rather than by templating.
+
+### 2.3 Code changes
+
+- [`domain.ts`](../src/domain.ts): replace `Planner.decide(context): Decision`
+  with an `Agent.run(context, toolExecutor): Promise<AgentOutcome>` interface,
+  where `AgentOutcome = { reply } | { proposedBooking } | { handoff }`. Each
+  tool gets a Zod argument schema and a typed result.
+- [`adapters.ts`](../src/adapters.ts): `AzureAgent` implements the loop —
+  `tools: [...zodFunctions]`, `tool_choice: "auto"`, append `tool`-role
+  messages, iterate until a final reply or budget exhaustion. The demo-mode
+  planner becomes a scripted tool-sequence player so `MODE=demo` stays
+  LLM-free and CI stays deterministic.
+- `Session` in [`referral-frontdesk.ts`](../src/referral-frontdesk.ts) gains a
+  bounded per-call message history (the model finally has memory of prior
+  turns instead of the server reconstructing `ReferralContext` each turn). Cap
+  it (about the last 10 turns) and reduce old turns to tool-call skeletons to
+  control token growth.
+- [`model-guard.ts`](../src/model-guard.ts): add a **per-turn budget** (about
+  4 calls) alongside the per-process and per-minute limits; the `active`
+  concurrency flag must become loop-aware so one turn's sequential calls are
+  not blocked as concurrent.
+- Tests: tools become individually unit-testable. The agent loop is tested
+  with a fake model client that emits scripted tool-call sequences — the same
+  pattern as the existing fake-client tests in
+  [`referral-interpreter.test.ts`](../tests/referral-interpreter.test.ts).
+
+## 3. Trade-offs
+
+- **Latency is the binding constraint.** Today is one model call per turn; an
+  agent loop is 2–4 sequential calls while a caller waits on the phone. Twilio
+  `Gather` tolerates a few seconds, but this design should ride on
+  [`conversation-relay.ts`](../src/conversation-relay.ts) (streaming
+  WebSocket) rather than webhook TwiML, with filler audio ("let me check…")
+  while tools run.
+- **Model-phrased replies** are the point of going agentic, but they widen the
+  grounding surface. The reply gate mitigates: facts require a cited retrieved
+  passage; identifiers, dates and numbers must appear in tool results; length
+  is capped.
+- **Cost and nondeterminism** rise roughly 3–4× per turn. The scripted
+  demo-mode player keeps local development and CI free of model calls.
+
+## 4. Migration path
+
+Each phase is independently shippable and reversible.
+
+1. **Read-only agency.** The model loops over `identify_patient`,
+   `search_availability` and `answer_faq` only; all replies stay templated;
+   writes keep today's path. Low risk; proves the loop, the guard changes and
+   the latency budget.
+2. **Model-proposed bookings.** Add `propose_booking` behind the deterministic
+   confirmation gate described in §2.2.
+3. **Model-phrased replies.** Introduce the gated `speak` tool, ideally
+   together with moving voice transport to ConversationRelay.

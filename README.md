@@ -25,6 +25,10 @@ cannot generate hospital facts. Retrieval currently uses Elasticsearch keyword
 search, not embeddings or vector search. Ambiguous/unsupported requests go to
 staff. Without a configured staff number, callers are told no transfer occurred.
 
+Today the model acts as an intent router with deterministic server control
+flow. The proposed refactor toward a model-driven agent loop is specified in
+[docs/agentic-architecture.md](docs/agentic-architecture.md).
+
 ## Local setup
 
 Requires Node.js 24+ and npm.
