@@ -198,6 +198,7 @@ export class ReferralFrontdesk implements VoiceHandler {
       || selection(speech, "slot", 3) !== null || selection(speech, "book", 3) !== null
       || selection(speech.replace(/^(book|reserve)\s+/i, ""), "option", 3) !== null
       || /^(availability|available|appointments?|repeat)[.!?]*$/i.test(speech);
+    let spokenReply: string | undefined;
     if (this.interpreter && !directCommand) {
       const intent = await this.tryInterpret(session, speech, now);
       if (!intent) {
@@ -214,21 +215,25 @@ export class ReferralFrontdesk implements VoiceHandler {
           if (session.pending) return say(this.confirmation(session.pending));
           return say("There is no appointment awaiting confirmation. Choose an offered option first, for example book option one.");
         case "patient_number":
+          spokenReply = intent.spokenReply;
           speech = `patient ${intent.patientNumber}`;
           break;
         case "patient_name": {
+          spokenReply = intent.spokenReply;
           const fullName = intent.fullName ? normalizePatientFullName(intent.fullName) : null;
           if (!fullName) return say("Please say the fictional patient's complete first and last name, or a demo patient number.");
           speech = `my name is ${fullName}`;
           break;
         }
         case "referral":
+          spokenReply = intent.spokenReply;
           speech = `referral ${intent.choice}`;
           break;
         case "choose_slot":
           speech = `book option ${intent.choice}`;
           break;
         case "availability":
+          spokenReply = intent.spokenReply;
           session.offered = null;
           try {
             availabilityWindows(intent, now);
@@ -292,7 +297,9 @@ export class ReferralFrontdesk implements VoiceHandler {
       if (!patient) return say("That demo patient was not found. Say their fictional first and last name again, a demo patient number, or staff.");
       const response = await this.selectPatient(session, patient, now);
       const firstName = patient.first_name.trim().replace(/^Demo\s+(?=\S)/i, "");
-      return { ...response, message: `Welcome, ${firstName}. ${response.message}` };
+      return this.withSpokenReply(
+        { ...response, message: `Welcome, ${firstName}. ${response.message}` }, spokenReply,
+      );
     }
     if (!session.patientId) return say("Say a demo patient number, for example patient one, or the fictional patient's first and last name. Do not give real personal information.");
     const referralNumber = selection(speech, "referral", 3);
@@ -314,7 +321,31 @@ export class ReferralFrontdesk implements VoiceHandler {
       session.offered = null;
       return say("That referral is no longer active or available. Say the patient number again to refresh the referral list.");
     }
-    return this.describeReferral(session, referral, now);
+    return this.withSpokenReply(await this.describeReferral(session, referral, now), spokenReply);
+  }
+
+  private withSpokenReply(reply: Reply, spokenReply: string | undefined): Reply {
+    if (!spokenReply || reply.transfer || reply.end
+      || (!reply.message.startsWith("Welcome,") && !/\bOption \d+:/.test(reply.message))) {
+      return reply;
+    }
+    const optionFacts = [...reply.message.matchAll(/\bOption (\d+): (.+?), 30 minutes\./g)];
+    const referralFacts = [...reply.message.matchAll(/\bReferral (\d+): ([^,]+) at (.+?), from (.+?)\./g)];
+    const clinic = / at (.+?), from .+?:/.exec(reply.message)?.[1];
+    const missingOption = optionFacts.some(([, option, time]) =>
+      !option || !time || !new RegExp(`\\bOption\\s+${option}\\b`, "i").test(spokenReply)
+      || !spokenReply.toLocaleLowerCase().includes(time.toLocaleLowerCase()));
+    const missingReferral = referralFacts.some(([, option, service, name, source]) =>
+      !option || !service || !name || !source
+      || !new RegExp(`\\bReferral\\s+${option}\\b`, "i").test(spokenReply)
+      || ![service, name, source].every((fact) => spokenReply.toLocaleLowerCase().includes(fact.toLocaleLowerCase())));
+    if ((!optionFacts.length && !referralFacts.length)
+      || missingOption || missingReferral
+      || (clinic && !spokenReply.toLocaleLowerCase().includes(clinic.toLocaleLowerCase()))) {
+      log("warn", "agent_spoken_reply_rejected", { reason: "missing_grounded_detail" });
+      return reply;
+    }
+    return { ...reply, message: spokenReply };
   }
 
   private handoff(session: Session): Reply {

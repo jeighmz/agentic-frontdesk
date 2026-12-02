@@ -42,6 +42,7 @@ const context: ReferralContext = {
 const intent: ReferralIntent = {
   action: "choose_slot", choice: 2,
 };
+const spokenIntent: ReferralIntent = { action: "availability", date: null, period: null };
 
 function completion(value: unknown, finishReason = "tool_calls", name = "referral_intent", callCount = 1) {
   return {
@@ -83,6 +84,10 @@ function toolCall(name: string, args: unknown) {
       },
     }],
   };
+}
+
+function speakCall(message = "I found Pat and Demo Clinic. Option 1 is available.", decision = spokenIntent) {
+  return toolCall("speak", { intent: decision, message });
 }
 
 type RequestBody = {
@@ -135,7 +140,7 @@ function fakeTools(proposal: ProposeBookingResult = {
   return { tools, calls };
 }
 
-test("Azure routing uses a single bounded function decision, not model-generated spoken responses", async () => {
+test("Azure routing without observation tools remains a bounded single function decision", async () => {
   const { planner, requests } = interpreter(completion(intent));
   assert.deepEqual(await planner.interpret(context), intent);
   assert.equal(requests.length, 1);
@@ -166,20 +171,22 @@ test("malformed, truncated, fabricated and unknown tool decisions are rejected",
   }
 });
 
-test("read-only observations feed a bounded agent loop that still ends with one structured intent", async () => {
+test("read-only observations feed a bounded agent loop that ends with a structured spoken response", async () => {
   const { tools, calls } = fakeTools();
   const { planner, requests } = agentInterpreter([
     toolCall("identify_patient", { patientNumber: 7, fullName: null }),
-    completion(intent),
+    speakCall(),
   ]);
-  assert.deepEqual(await planner.interpret(context, tools), intent);
+  assert.deepEqual(await planner.interpret(context, tools), {
+    ...spokenIntent, spokenReply: "I found Pat and Demo Clinic. Option 1 is available.",
+  });
   assert.equal(requests.length, 2);
   assert.deepEqual(calls, [{ tool: "identify_patient", args: { patientNumber: 7, fullName: null } }]);
   const first = requests[0];
   assert.ok(first);
   assert.equal(first.tool_choice, "required");
   assert.deepEqual(first.tools.map((tool) => tool.function.name).sort(),
-    ["identify_patient", "propose_booking", "referral_intent", "search_availability"]);
+    ["identify_patient", "propose_booking", "search_availability", "speak"]);
   const second = requests[1];
   assert.ok(second);
   const observation = second.messages.find((message) => message.role === "tool");
@@ -196,26 +203,58 @@ test("read-only observations feed a bounded agent loop that still ends with one 
   assert.deepEqual(single.requests[0]?.tool_choice, { type: "function", function: { name: "referral_intent" } });
 });
 
-test("the agent loop logs the backend model, each chosen tool and the decided intent without speech", async (t) => {
+test("speak requires observed data and rejects unsupported facts or booking claims", async () => {
+  const { tools } = fakeTools();
+  const ungrounded = agentInterpreter([speakCall()]);
+  await assert.rejects(ungrounded.planner.interpret(context, tools), /requires non-empty observed tool evidence/);
+  const overlong = agentInterpreter([
+    toolCall("identify_patient", { patientNumber: 7, fullName: null }),
+    speakCall("x".repeat(501)),
+  ]);
+  await assert.rejects(overlong.planner.interpret(context, tools));
+  const fabricatedNumber = agentInterpreter([
+    toolCall("identify_patient", { patientNumber: 7, fullName: null }),
+    speakCall("Option 2 is available at Demo Clinic."),
+  ]);
+  await assert.rejects(fabricatedNumber.planner.interpret(context, tools), /number not present/);
+
+  for (const message of [
+    "I found Pat at Fictional Center. Option 9 is available.",
+    "I booked your appointment.",
+    "I found a booking_ref_fake for you.",
+    "Your appointment is confirmed.",
+  ]) {
+    const invalid = agentInterpreter([
+      toolCall("identify_patient", { patientNumber: 7, fullName: null }),
+      speakCall(message),
+    ]);
+    await assert.rejects(invalid.planner.interpret(context, tools));
+  }
+});
+
+test("the agent loop logs backend calls and decisions without caller or generated speech", async (t) => {
   const entries: string[] = [];
   t.mock.method(console, "log", (entry: string) => entries.push(String(entry)));
   const { planner } = agentInterpreter([
     toolCall("identify_patient", { patientNumber: 7, fullName: null }),
-    completion(intent),
+    speakCall(),
   ]);
-  assert.deepEqual(await planner.interpret(context, fakeTools().tools), intent);
+  assert.deepEqual(await planner.interpret(context, fakeTools().tools), {
+    ...spokenIntent, spokenReply: "I found Pat and Demo Clinic. Option 1 is available.",
+  });
   const logged = entries.map((entry) => JSON.parse(entry));
   const modelCalls = logged.filter((entry) => entry.event === "agent_model_call_completed");
   assert.deepEqual(modelCalls.map((entry) => [entry.model, entry.attempt, entry.tool]), [
     ["test-deployment", 1, "identify_patient"],
-    ["test-deployment", 2, "referral_intent"],
+    ["test-deployment", 2, "speak"],
   ]);
   assert.ok(modelCalls.every((entry) => entry.durationMs >= 0));
   const decided = logged.find((entry) => entry.event === "agent_intent_decided");
   assert.equal(decided?.model, "test-deployment");
-  assert.equal(decided?.intentAction, "choose_slot");
+  assert.equal(decided?.intentAction, "availability");
   assert.equal(decided?.toolCalls, 1);
   assert.ok(!entries.join().includes("second appointment"));
+  assert.ok(!entries.join().includes("I found Pat"));
   assert.ok(!entries.join().includes("patientNumber"));
   // A successful proposal is also a logged decision ending the loop.
   entries.length = 0;
@@ -229,19 +268,21 @@ test("the agent loop logs the backend model, each chosen tool and the decided in
   assert.ok(!entries.join().includes("slot_demo_0900"));
 });
 
-test("the per-turn budget forces the final model call to the terminal intent", async () => {
+test("the per-turn budget forces the final model call to the terminal speak tool", async () => {
   const observations = Array.from({ length: MODEL_REQUEST_LIMITS.perTurn - 1 }, () =>
     toolCall("search_availability", { date: null, period: null }));
   const { tools, calls } = fakeTools();
-  const { planner, requests } = agentInterpreter([...observations, completion(intent)]);
-  assert.deepEqual(await planner.interpret(context, tools), intent);
+  const { planner, requests } = agentInterpreter([...observations, speakCall("I found 1 opening for Thursday at 9 AM.")]);
+  assert.deepEqual(await planner.interpret(context, tools), {
+    ...spokenIntent, spokenReply: "I found 1 opening for Thursday at 9 AM.",
+  });
   assert.equal(requests.length, MODEL_REQUEST_LIMITS.perTurn);
   assert.equal(calls.length, MODEL_REQUEST_LIMITS.perTurn - 1);
   for (const body of requests.slice(0, -1)) assert.equal(body.tool_choice, "required");
-  assert.deepEqual(requests.at(-1)?.tool_choice, { type: "function", function: { name: "referral_intent" } });
+  assert.deepEqual(requests.at(-1)?.tool_choice, { type: "function", function: { name: "speak" } });
   // A model that keeps observing past the budget is rejected, never retried.
   const defiant = agentInterpreter([...observations, toolCall("search_availability", { date: null, period: null })]);
-  await assert.rejects(defiant.planner.interpret(context, fakeTools().tools), /forced referral intent/);
+  await assert.rejects(defiant.planner.interpret(context, fakeTools().tools), /forced terminal tool/);
   assert.equal(defiant.requests.length, MODEL_REQUEST_LIMITS.perTurn);
 });
 
@@ -258,9 +299,9 @@ test("a successful proposal ends the agent loop at once with a server-synthesize
   const declined = fakeTools({ outcome: "unknown_slot" });
   const retry = agentInterpreter([
     toolCall("propose_booking", { slotId: "slot_invented" }),
-    completion(intent),
+    speakCall("I could not match that slot."),
   ]);
-  assert.deepEqual(await retry.planner.interpret(context, declined.tools), intent);
+  assert.equal((await retry.planner.interpret(context, declined.tools)).action, spokenIntent.action);
   assert.equal(retry.requests.length, 2);
   const observation = retry.requests[1]?.messages.find((message) => message.role === "tool");
   assert.ok(observation?.content?.includes('"outcome":"unknown_slot"'));
@@ -283,7 +324,7 @@ test("invalid or unknown observation calls are rejected before any tool executes
     toolCall("answer_faq", { query: "parking" }),
   ]) {
     const { tools, calls } = fakeTools();
-    const { planner } = agentInterpreter([response, completion(intent)]);
+    const { planner } = agentInterpreter([response, speakCall()]);
     await assert.rejects(planner.interpret(context, tools));
     assert.equal(calls.length, 0);
   }
@@ -297,7 +338,7 @@ test("every loop call consumes the shared model request guard budget", async () 
   const { planner, requests } = agentInterpreter([
     toolCall("search_availability", { date: null, period: null }),
     toolCall("search_availability", { date: null, period: null }),
-    completion(intent),
+    speakCall("I found 1 opening for Thursday at 9 AM."),
   ], guard);
   await assert.rejects(planner.interpret(context, tools),
     (error) => error instanceof ModelUsageLimitError && error.limit === "rate");
