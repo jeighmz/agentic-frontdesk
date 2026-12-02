@@ -409,6 +409,50 @@ test("AI full-name identification retains exact lookup and explicit referral sel
   assert.match(selected.reply.message, /Option 1/);
 });
 
+test("spoken replies apply only to informational results, never booking proposals", async () => {
+  let turn = 0;
+  let spokenReply = "";
+  const interpreter: ReferralInterpreter = {
+    async interpret() {
+      turn += 1;
+      return turn === 1
+        ? { action: "availability", date: null, period: null, spokenReply }
+        : { action: "choose_slot", choice: 1, spokenReply: "Your appointment is booked." };
+    },
+  };
+  const f = fixture(interpreter);
+  spokenReply = `For ${f.referral.service.replaceAll("_", " ")} at ${f.clinic.name}, from ${f.referral.source_hospital}: ${
+    f.slots.filter((slot) => slot.service === f.referral.service && slot.status === "available"
+      && Date.parse(slot.starts_at) > now).slice(0, 3).map((slot, index) =>
+      `Option ${index + 1}: ${new Intl.DateTimeFormat("en-US", {
+        timeZone: slot.time_zone, weekday: "long", year: "numeric", month: "long", day: "numeric",
+        hour: "numeric", minute: "2-digit", timeZoneName: "short",
+      }).format(new Date(slot.starts_at))}, 30 minutes.`).join(" ")
+  }`;
+  await f.handler.handle("call", 0, "");
+  await f.handler.handle("call", 1, f.patient.id);
+  const available = await f.handler.handle("call", 2, "Could you check what appointments are open?");
+  assert.equal(available.reply.message, spokenReply);
+  const proposed = await f.handler.handle("call", 3, "The first one works for me");
+  assert.match(proposed.reply.message, /Say yes to confirm or no to discard/);
+  assert.doesNotMatch(proposed.reply.message, /Your appointment is booked/);
+});
+
+test("incomplete spoken replies keep the server-authored slot details", async (t) => {
+  t.mock.method(console, "warn", () => {});
+  const interpreter: ReferralInterpreter = {
+    async interpret() {
+      return { action: "availability", date: null, period: null, spokenReply: "There are openings at the clinic." };
+    },
+  };
+  const f = fixture(interpreter);
+  await f.handler.handle("call", 0, "");
+  await f.handler.handle("call", 1, f.patient.id);
+  const result = await f.handler.handle("call", 2, "Could you check what appointments are open?");
+  assert.match(result.reply.message, /Option 1: .*30 minutes/);
+  assert.doesNotMatch(result.reply.message, /There are openings at the clinic/);
+});
+
 test("interpreter observation tools are read-only, session-scoped and expose only server-issued data", async () => {
   const f = fixture();
   const original = structuredClone(f.records.get(f.patient.id));

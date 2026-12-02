@@ -9,8 +9,9 @@ export const requestContext = new AsyncLocalStorage<{ requestId: string; turn?: 
 // structured logs — never caller speech or tool arguments.
 export type AgentTraceEvent = {
   at: string;
-  event: "agent_tool_observed" | "agent_tool_failed" | "agent_model_call_completed" | "agent_intent_decided";
-  tool?: "identify_patient" | "search_availability" | "propose_booking" | "referral_intent";
+  event: "agent_tool_observed" | "agent_tool_failed" | "agent_model_call_completed" | "agent_intent_decided"
+    | "agent_spoken_reply_rejected";
+  tool?: "identify_patient" | "search_availability" | "propose_booking" | "referral_intent" | "speak";
   outcome?: string;
   model?: string;
   attempt?: number;
@@ -22,6 +23,7 @@ export type AgentTraceEvent = {
 export const agentTrace = new AsyncLocalStorage<AgentTraceEvent[]>();
 const agentTraceEvents = new Set([
   "agent_tool_observed", "agent_tool_failed", "agent_model_call_completed", "agent_intent_decided",
+  "agent_spoken_reply_rejected",
 ]);
 const MAX_TRACE_EVENTS = 50;
 type Operation = "cosmos.containers.check" | "cosmos.patient.read" | "cosmos.patient.name_query"
@@ -36,7 +38,8 @@ type Event =
   | "relay_call_rejected" | "relay_session_started" | "relay_session_ended"
   | "relay_session_failed" | "relay_input_rejected" | "relay_handoff_ended"
   | "monitor_request_rejected" | "monitor_slots_failed"
-  | "agent_tool_observed" | "agent_tool_failed" | "agent_model_call_completed" | "agent_intent_decided";
+  | "agent_tool_observed" | "agent_tool_failed" | "agent_model_call_completed" | "agent_intent_decided"
+  | "agent_spoken_reply_rejected";
 type Details = {
   operation?: Operation;
   mode?: "demo" | "cloud" | "referrals" | "referrals-demo";
@@ -48,11 +51,11 @@ type Details = {
   category?: "state_conflict" | "request_error";
   reason?: "invalid_signature" | "invalid_payload" | "capacity" | "busy"
     | "duration_limit" | "setup_timeout" | "transport_closed" | "ended" | "provider_error"
-    | "playback_timeout" | "handoff_failed";
+    | "playback_timeout" | "handoff_failed" | "missing_grounded_detail";
   limit?: "process" | "rate" | "concurrency";
   requestsUsed?: number;
   requestsRemaining?: number;
-  tool?: "identify_patient" | "search_availability" | "propose_booking" | "referral_intent";
+  tool?: "identify_patient" | "search_availability" | "propose_booking" | "referral_intent" | "speak";
   outcome?: string;
   model?: string;
   attempt?: number;

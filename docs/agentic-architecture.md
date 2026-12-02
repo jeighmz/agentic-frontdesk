@@ -1,6 +1,6 @@
 # From intent routing to an agentic front desk
 
-Status: **phases 1–2 implemented** for the referral flow (see §4); later phases
+Status: **phases 1–3 implemented** for the referral flow (see §4); later phases
 remain proposals.
 
 This document assesses where the current architecture sits on the
@@ -197,5 +197,15 @@ Each phase is independently shippable and reversible.
    `ReferralStore.book`, exactly as §2.2 requires. `DemoReferralAgent`
    showcases the same path LLM-free: slot choices are staged through
    `propose_booking` and logged as `agent_tool_observed`.
-3. **Model-phrased replies.** Introduce the gated `speak` tool, ideally
-   together with moving voice transport to ConversationRelay.
+3. **Model-phrased replies.** ✅ Implemented for the Azure referral agent.
+   The bounded loop now ends with a `speak` tool carrying both a structured
+   intent and a caller-facing message capped at 500 characters. The server
+   requires at least one observation result, rejects numbers and capitalized
+   names absent from tool results, and rejects claims that a booking or
+   transfer occurred. The server also retains every offered option number and
+   time plus its clinic/referral details before using the model wording.
+   Phrasing is used only for successful informational replies; handoffs,
+   booking proposals, confirmations and booking results remain
+   server-authored. ConversationRelay support was already available, so this
+   phase does not change voice transport. FAQ citations remain deferred with
+   `answer_faq`, which is not yet part of the referral agent loop.
