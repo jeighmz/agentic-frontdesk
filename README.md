@@ -713,6 +713,14 @@ Set `MONITOR_TOKEN` (at least 16 characters) to enable a read-only dashboard at
   are captured in memory by wrapping the voice handler, so they work with both
   the `gather` and `relay` transports and are lost on restart. Memory is bounded
   (20 most recent calls, 60 turns per call, truncated text).
+- **Agent actions** inline in the transcript: each turn that ran the agent loop
+  shows its trace between the caller's speech and the agent's reply — every
+  model call (backend model, attempt, chosen tool, duration), every tool
+  observation with its outcome and duration, failed tools with a sanitized
+  error type, and the final decided intent with its tool-call count. The trace
+  mirrors the `agent_*` log events exactly (never caller speech or tool
+  arguments) and is bounded to 30 entries per turn. Deterministic turns, such
+  as "patient one" direct commands, have no trace by design.
 - **Appointment slots**: in referral modes, the next upcoming demo slots across
   all clinics from the referral store (Cosmos, or memory in `referrals-demo`,
   including `booked`/`blocked` status, clinic names
