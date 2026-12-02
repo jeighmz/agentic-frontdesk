@@ -3,6 +3,27 @@ import { ZodError } from "zod";
 import { StateConflict } from "./domain.ts";
 
 export const requestContext = new AsyncLocalStorage<{ requestId: string; turn?: number }>();
+
+// Agent events observed while handling one voice turn, mirrored to an active
+// collector (the monitor). Entries carry only the sanitized fields that reach
+// structured logs — never caller speech or tool arguments.
+export type AgentTraceEvent = {
+  at: string;
+  event: "agent_tool_observed" | "agent_tool_failed" | "agent_model_call_completed" | "agent_intent_decided";
+  tool?: "identify_patient" | "search_availability" | "propose_booking" | "referral_intent";
+  outcome?: string;
+  model?: string;
+  attempt?: number;
+  toolCalls?: number;
+  intentAction?: string;
+  durationMs?: number;
+  errorType?: string;
+};
+export const agentTrace = new AsyncLocalStorage<AgentTraceEvent[]>();
+const agentTraceEvents = new Set([
+  "agent_tool_observed", "agent_tool_failed", "agent_model_call_completed", "agent_intent_decided",
+]);
+const MAX_TRACE_EVENTS = 50;
 type Operation = "cosmos.containers.check" | "cosmos.patient.read" | "cosmos.patient.name_query"
   | "cosmos.clinic.read" | "cosmos.slots.query" | "cosmos.referral.book"
   | "cosmos.booking.intent" | "cosmos.booking.slot" | "cosmos.booking.finalize" | "cosmos.booking.release"
@@ -103,8 +124,23 @@ export function errorDetails(error: unknown) {
 }
 
 export function log(level: "info" | "warn" | "error", event: Event, details: Details = {}) {
+  const timestamp = new Date().toISOString();
+  const trace = agentTrace.getStore();
+  if (trace && agentTraceEvents.has(event) && trace.length < MAX_TRACE_EVENTS) {
+    trace.push({
+      at: timestamp, event: event as AgentTraceEvent["event"],
+      ...(details.tool !== undefined ? { tool: details.tool } : {}),
+      ...(details.outcome !== undefined ? { outcome: details.outcome } : {}),
+      ...(details.model !== undefined ? { model: details.model } : {}),
+      ...(details.attempt !== undefined ? { attempt: details.attempt } : {}),
+      ...(details.toolCalls !== undefined ? { toolCalls: details.toolCalls } : {}),
+      ...(details.intentAction !== undefined ? { intentAction: details.intentAction } : {}),
+      ...(details.durationMs !== undefined ? { durationMs: details.durationMs } : {}),
+      ...(details.error ? { errorType: details.error.type } : {}),
+    });
+  }
   const entry = JSON.stringify({
-    timestamp: new Date().toISOString(), level, event, ...requestContext.getStore(), ...details,
+    timestamp, level, event, ...requestContext.getStore(), ...details,
   });
   if (level === "error") console.error(entry);
   else if (level === "warn") console.warn(entry);

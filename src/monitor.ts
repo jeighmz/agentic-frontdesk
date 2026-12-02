@@ -1,9 +1,9 @@
 import express from "express";
 import { timingSafeEqual } from "node:crypto";
 import type { Reply, VoiceHandler } from "./domain.ts";
-import { errorDetails, log } from "./logging.ts";
+import { agentTrace, errorDetails, log, type AgentTraceEvent } from "./logging.ts";
 
-export const MONITOR_LIMITS = { maxCalls: 20, maxTurns: 60, maxTextLength: 600 } as const;
+export const MONITOR_LIMITS = { maxCalls: 20, maxTurns: 60, maxTextLength: 600, maxTraceEvents: 30 } as const;
 
 export type MonitorSlot = {
   id: string;
@@ -38,6 +38,7 @@ type MonitorTurn = {
   caller: string | null;
   agent: string | null;
   failed: boolean;
+  trace: AgentTraceEvent[];
 };
 export type MonitorCall = {
   callId: string;
@@ -64,14 +65,17 @@ export class CallMonitor {
   wrap(handler: VoiceHandler, contextOf?: (callId: string) => CallContext | null): VoiceHandler {
     return {
       handle: async (callId, turn, speech) => {
+        // Collect the agent events logged while this turn runs; the entries
+        // are the same sanitized fields that reach structured logs.
+        const trace: AgentTraceEvent[] = [];
         try {
-          const result = await handler.handle(callId, turn, speech);
-          this.record(callId, result.turn, speech, result.reply, false, contextOf);
+          const result = await agentTrace.run(trace, () => handler.handle(callId, turn, speech));
+          this.record(callId, result.turn, speech, result.reply, false, trace, contextOf);
           return result;
         } catch (error) {
           // turn + 1 is this turn's would-be result turn; recording the request
           // turn would collide with and erase the previous successful entry.
-          this.record(callId, turn + 1, speech, null, true, contextOf);
+          this.record(callId, turn + 1, speech, null, true, trace, contextOf);
           throw error;
         }
       },
@@ -83,7 +87,7 @@ export class CallMonitor {
       .map((call) => ({
         ...call,
         context: call.context ? { ...call.context } : null,
-        turns: call.turns.map((turn) => ({ ...turn })),
+        turns: call.turns.map((turn) => ({ ...turn, trace: turn.trace.map((step) => ({ ...step })) })),
       }))
       .reverse();
   }
@@ -99,7 +103,7 @@ export class CallMonitor {
 
   private record(
     callId: string, turn: number, speech: string, reply: Reply | null, failed: boolean,
-    contextOf?: (callId: string) => CallContext | null,
+    trace: AgentTraceEvent[], contextOf?: (callId: string) => CallContext | null,
   ): void {
     const at = new Date(this.now()).toISOString();
     const call = this.calls.get(callId)
@@ -117,6 +121,7 @@ export class CallMonitor {
       caller: speech.trim() ? truncate(speech.trim()) : null,
       agent: reply ? truncate(reply.message) : null,
       failed,
+      trace: trace.slice(0, MONITOR_LIMITS.maxTraceEvents),
     };
     // Webhook/WS replays repeat a turn; overwrite instead of duplicating it.
     if (call.turns.at(-1)?.turn === turn) call.turns[call.turns.length - 1] = entry;
@@ -206,6 +211,10 @@ const PAGE = `<!doctype html>
   .bubble.caller { background: var(--caller); margin-left: auto; border-bottom-right-radius: 3px; }
   .bubble.agent { background: var(--agent); margin-right: auto; border-bottom-left-radius: 3px; }
   .bubble.failed { border: 1px solid var(--red); }
+  .trace { max-width: 82%; margin: 2px 0 8px; margin-right: auto; padding: 7px 12px; background: var(--panel); border-left: 2px solid var(--accent); border-radius: 0 10px 10px 0; font: 11px/1.6 ui-monospace, monospace; color: var(--muted); }
+  .trace .who { font-size: 10px; font-family: system-ui, -apple-system, "Segoe UI", sans-serif; color: var(--accent); margin-bottom: 3px; text-transform: uppercase; letter-spacing: .05em; }
+  .trace .decided { color: var(--green); }
+  .trace .toolfail { color: var(--red); }
   .endnote { text-align: center; color: var(--muted); font-size: 11px; margin: 10px 0 4px; text-transform: uppercase; letter-spacing: .06em; }
   table { width: 100%; border-collapse: collapse; font-size: 12px; }
   th { text-align: left; color: var(--muted); font-weight: 500; padding: 4px 8px; position: sticky; top: 0; background: var(--bg); }
@@ -264,6 +273,22 @@ const PAGE = `<!doctype html>
     }
   }
 
+  function traceLine(step) {
+    const ms = step.durationMs !== undefined ? " \u00b7 " + step.durationMs + " ms" : "";
+    if (step.event === "agent_model_call_completed") {
+      return { text: "\u2699 model " + (step.model ?? "?") + " \u00b7 call " + (step.attempt ?? "?") + " \u2192 " + (step.tool ?? "?") + ms, cls: null };
+    }
+    if (step.event === "agent_tool_observed") {
+      return { text: "\u21b3 tool " + (step.tool ?? "?") + " \u2192 " + (step.outcome ?? "?") + ms, cls: null };
+    }
+    if (step.event === "agent_tool_failed") {
+      return { text: "\u2717 tool " + (step.tool ?? "?") + " failed (" + (step.errorType ?? "error") + ")" + ms, cls: "toolfail" };
+    }
+    return { text: "\u2713 intent: " + (step.intentAction ?? "?")
+      + (step.model ? " \u00b7 " + step.model : "")
+      + (step.toolCalls !== undefined ? " \u00b7 " + step.toolCalls + " tool call" + (step.toolCalls === 1 ? "" : "s") : ""), cls: "decided" };
+  }
+
   function renderTranscript() {
     const box = document.getElementById("transcript");
     const stick = box.scrollHeight - box.scrollTop - box.clientHeight < 40;
@@ -275,6 +300,15 @@ const PAGE = `<!doctype html>
         const bubble = el("div", "bubble caller");
         bubble.append(el("div", "who", "Caller · " + timeFmt.format(new Date(turn.at))), el("div", null, turn.caller));
         box.append(bubble);
+      }
+      if (turn.trace && turn.trace.length) {
+        const traceBox = el("div", "trace");
+        traceBox.append(el("div", "who", "Agent actions"));
+        for (const step of turn.trace) {
+          const line = traceLine(step);
+          traceBox.append(el("div", line.cls, line.text));
+        }
+        box.append(traceBox);
       }
       const bubble = el("div", "bubble agent" + (turn.failed ? " failed" : ""));
       bubble.append(

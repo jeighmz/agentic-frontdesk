@@ -6,6 +6,7 @@ import type { AddressInfo } from "node:net";
 import { createApp } from "../src/app.ts";
 import { readConfig } from "../src/config.ts";
 import { CallMonitor, cacheSlots, createMonitorRouter, MONITOR_LIMITS, type MonitorSlot, type SlotsView } from "../src/monitor.ts";
+import { errorDetails, log } from "../src/logging.ts";
 import type { VoiceHandler } from "../src/domain.ts";
 
 const TOKEN = "monitor-test-token-0123456789";
@@ -181,4 +182,69 @@ test("handler call context is captured per call and exposed in snapshots", async
   const byId = Object.fromEntries(monitor.snapshot().map((call) => [call.callId, call.context]));
   assert.deepEqual(byId[callSid("a")], { patient: "Casey Demo", clinicId: "clinic_001", service: "physical_therapy" });
   assert.equal(byId[callSid("b")], null);
+});
+
+test("the agent trace is captured per turn with sanitized fields and never caller speech", async (t) => {
+  t.mock.method(console, "log", () => {});
+  t.mock.method(console, "error", () => {});
+  const monitor = new CallMonitor(() => 1700000000000);
+  const wrapped = monitor.wrap({
+    async handle(_callId, turn, speech) {
+      if (speech) {
+        log("info", "agent_model_call_completed", { model: "test-deployment", attempt: 1, tool: "identify_patient", durationMs: 42 });
+        log("info", "agent_tool_observed", { tool: "identify_patient", outcome: "found", durationMs: 7 });
+        log("error", "agent_tool_failed", {
+          tool: "search_availability", durationMs: 3, error: errorDetails(new TypeError("private detail")),
+        });
+        log("info", "agent_intent_decided", { model: "test-deployment", attempt: 2, toolCalls: 1, intentAction: "patient_number" });
+      }
+      return { reply: { message: "Welcome.", transfer: false, end: false }, turn: turn + 1 };
+    },
+  });
+  await wrapped.handle(callSid("t"), 0, "");
+  await wrapped.handle(callSid("t"), 1, "I'm the 53rd patient");
+  const [call] = monitor.snapshot();
+  assert.deepEqual(call?.turns[0]?.trace, []);
+  const trace = call?.turns[1]?.trace;
+  assert.deepEqual(trace?.map((step) => step.event),
+    ["agent_model_call_completed", "agent_tool_observed", "agent_tool_failed", "agent_intent_decided"]);
+  assert.deepEqual(trace?.[0], {
+    at: trace[0]?.at, event: "agent_model_call_completed",
+    model: "test-deployment", attempt: 1, tool: "identify_patient", durationMs: 42,
+  });
+  assert.equal(trace?.[1]?.outcome, "found");
+  assert.equal(trace?.[2]?.errorType, "TypeError");
+  assert.equal(trace?.[3]?.intentAction, "patient_number");
+  const serialized = JSON.stringify(call);
+  assert.ok(!serialized.includes("private detail"));
+  assert.equal(call?.turns[1]?.caller, "I'm the 53rd patient"); // transcript keeps speech; the trace does not duplicate it
+  assert.ok(!JSON.stringify(trace).includes("53rd"));
+  // Agent events logged outside a wrapped turn are ignored, not misattributed.
+  log("info", "agent_tool_observed", { tool: "identify_patient", outcome: "found" });
+  assert.deepEqual(monitor.snapshot()[0]?.turns[1]?.trace?.length, 4);
+});
+
+test("failed turns keep the trace collected before the error and the trace length is bounded", async (t) => {
+  t.mock.method(console, "log", () => {});
+  const monitor = new CallMonitor(() => 1700000000000);
+  await assert.rejects(monitor.wrap({
+    async handle() {
+      log("info", "agent_model_call_completed", { model: "test-deployment", attempt: 1, tool: "referral_intent" });
+      throw new Error("boom");
+    },
+  }).handle(callSid("f"), 0, "hello"));
+  const [failedCall] = monitor.snapshot();
+  assert.equal(failedCall?.turns[0]?.failed, true);
+  assert.deepEqual(failedCall?.turns[0]?.trace?.map((step) => step.event), ["agent_model_call_completed"]);
+  const flooded = new CallMonitor(() => 1700000000000);
+  await flooded.wrap({
+    async handle(_callId, turn) {
+      for (let index = 0; index < 100; index += 1) {
+        log("info", "agent_tool_observed", { tool: "search_availability", outcome: "ok" });
+      }
+      return { reply: { message: "ok", transfer: false, end: false }, turn: turn + 1 };
+    },
+  }).handle(callSid("g"), 0, "flood");
+  const traceLength = flooded.snapshot()[0]?.turns[0]?.trace.length ?? 0;
+  assert.ok(traceLength > 0 && traceLength <= MONITOR_LIMITS.maxTraceEvents);
 });
