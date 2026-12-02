@@ -143,8 +143,12 @@ Without Azure configuration, a deterministic LLM-free demo agent plays the
 model's role: it observes current data through the same read-only tools
 (`identify_patient`, `search_availability`) before committing to one structured
 intent, so the agentic loop is exercised end to end with zero model calls and
-no cost. Each observation is logged as an `agent_tool_observed` event (tool
-name and outcome only — never caller speech).
+no cost. The agentic trace is fully logged: each observation as an
+`agent_tool_observed` event (tool name, outcome, and duration only — never
+caller speech) and each turn's decision as `agent_intent_decided`, whose
+`model` field reads `deterministic-demo` so it is unmistakable that no backend
+model was called. With Azure configured, the same events carry the deployment
+name plus one `agent_model_call_completed` per model round trip.
 
 Try, in order: **"My name is Terry Armstrong"** (or "patient one"), **"Do you
 have anything tomorrow morning?"**, **"The first one works for me"**, then
@@ -661,6 +665,15 @@ Voice requests now print structured JSON logs to the app terminal:
   `cosmos.slots.query`, `cosmos.referral.book`, `cosmos.booking.*`, or
   `azure_openai.referrals.interpret`), duration,
   and safe error details. Container checks are logged at startup as well.
+- `agent_model_call_completed` / `agent_intent_decided` / `agent_tool_observed`
+  / `agent_tool_failed`: the agentic trace for each referral turn. Every model
+  call logs the backend model (the Azure OpenAI deployment name, or
+  `deterministic-demo` when the LLM-free showcase agent runs), the loop attempt
+  number, the tool the model chose (`identify_patient`, `search_availability`,
+  `propose_booking`, or the terminal `referral_intent`), and duration. Each
+  tool execution logs its name, outcome, and duration — or safe error details
+  when it fails. The turn ends with the decided intent action and how many tool
+  calls preceded it. Caller speech and tool arguments are never logged.
 - `voice_request_failed`: sanitized error type, Cosmos HTTP/substatus codes and
   activity ID when available, troubleshooting hints, or schema issue field
   paths/codes. Raw error messages, stacks, documents, and validation values are

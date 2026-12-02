@@ -4,7 +4,7 @@ import { zodFunction } from "openai/helpers/zod";
 import { z } from "zod";
 import { availabilityPreferenceSchema, type AvailabilityPreference } from "./availability.ts";
 import type { AzureOpenAIConfig } from "./config.ts";
-import { observeOperation } from "./logging.ts";
+import { log, observeOperation } from "./logging.ts";
 import { MODEL_REQUEST_LIMITS, ModelRequestGuard, modelRequestGuard } from "./model-guard.ts";
 
 const modelIntentOptions = [
@@ -150,6 +150,7 @@ export class AzureReferralInterpreter implements ReferralInterpreter {
         // The last allowed call is forced to the terminal intent so the loop
         // always ends within the per-turn model budget.
         const finalCall = !tools || attempt === MODEL_REQUEST_LIMITS.perTurn;
+        const callStart = performance.now();
         const response = await this.guard.run(() => this.client.chat.completions.create({
           model: this.deployment,
           max_completion_tokens: MODEL_REQUEST_LIMITS.maxOutputTokens,
@@ -166,28 +167,48 @@ export class AzureReferralInterpreter implements ReferralInterpreter {
           || !tool || tool.type !== "function") {
           throw new Error("Azure OpenAI did not return one complete referral tool call");
         }
-        if (tool.function.name === "referral_intent") {
-          return toolSchema.parse(JSON.parse(tool.function.arguments)).intent;
+        const name = tool.function.name;
+        if (name === "referral_intent") {
+          log("info", "agent_model_call_completed", {
+            model: this.deployment, attempt, tool: "referral_intent",
+            durationMs: Math.round(performance.now() - callStart),
+          });
+          const decided = toolSchema.parse(JSON.parse(tool.function.arguments)).intent;
+          log("info", "agent_intent_decided", {
+            model: this.deployment, attempt, toolCalls: attempt - 1, intentAction: decided.action,
+          });
+          return decided;
         }
         if (finalCall || !tools) throw new Error("Azure OpenAI ignored the forced referral intent");
+        if (name !== "identify_patient" && name !== "search_availability" && name !== "propose_booking") {
+          throw new Error("Azure OpenAI called an unknown tool");
+        }
+        // Log tool names only from this closed set, never raw model output.
+        log("info", "agent_model_call_completed", {
+          model: this.deployment, attempt, tool: name,
+          durationMs: Math.round(performance.now() - callStart),
+        });
         let result: IdentifyPatientResult | SearchAvailabilityResult | ProposeBookingResult;
-        if (tool.function.name === "identify_patient") {
+        if (name === "identify_patient") {
           const args = identifyPatientArgsSchema.parse(JSON.parse(tool.function.arguments));
           if ((args.patientNumber === null) === (args.fullName === null)) {
             throw new Error("identify_patient requires exactly one of patientNumber or fullName");
           }
           result = await tools.identifyPatient(args);
-        } else if (tool.function.name === "search_availability") {
+        } else if (name === "search_availability") {
           result = await tools.searchAvailability(availabilityPreferenceSchema.parse(JSON.parse(tool.function.arguments)));
-        } else if (tool.function.name === "propose_booking") {
+        } else {
           const proposal = await tools.proposeBooking(proposeBookingArgsSchema.parse(JSON.parse(tool.function.arguments)));
           // A staged proposal ends the agent loop at once: the server speaks the
           // confirmation prompt itself and the deterministic yes/no gate owns
           // the next utterance. Failed proposals are observations to learn from.
-          if (proposal.outcome === "proposed") return { action: "booking_proposed" };
+          if (proposal.outcome === "proposed") {
+            log("info", "agent_intent_decided", {
+              model: this.deployment, attempt, toolCalls: attempt, intentAction: "booking_proposed",
+            });
+            return { action: "booking_proposed" };
+          }
           result = proposal;
-        } else {
-          throw new Error("Azure OpenAI called an unknown tool");
         }
         messages.push(
           { role: "assistant", content: null, tool_calls: [tool] },

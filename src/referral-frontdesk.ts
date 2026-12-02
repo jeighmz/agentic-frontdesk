@@ -5,10 +5,11 @@ import type { BookingRequest, BookingResult } from "./booking.ts";
 import type { Reply, VoiceHandler } from "./domain.ts";
 import { CLINIC_TIME_ZONE, isSchedulableReferral, normalizePatientFullName, type Patient, type Referral } from "./referral-models.ts";
 import {
-  referralIntentSchema, type ReferralAgentTools, type ReferralIntent, type ReferralInterpreter,
+  referralIntentSchema, type IdentifyPatientArgs, type ProposeBookingArgs,
+  type ReferralAgentTools, type ReferralIntent, type ReferralInterpreter,
 } from "./referral-interpreter.ts";
 import { ModelUsageLimitError } from "./model-guard.ts";
-import { log } from "./logging.ts";
+import { errorDetails, log } from "./logging.ts";
 import type { ReferralStore } from "./referral-store.ts";
 
 export type CallContext = { patient: string | null; clinicId: string | null; service: string | null };
@@ -360,12 +361,26 @@ export class ReferralFrontdesk implements VoiceHandler {
   // "yes" through the deterministic confirmation gate in respond(). Proposals
   // accept only slot ids the server issued during this call (the offered slots
   // or a search_availability observation), so invented ids are structurally
-  // inert. Each call is logged by tool name and outcome only; speech and
-  // arguments are never logged.
+  // inert. Each call is logged by tool name, outcome and duration only; speech
+  // and arguments are never logged.
   private agentTools(session: Session, now: number): ReferralAgentTools {
-    const observed = <T extends { outcome: string }>(tool: "identify_patient" | "search_availability" | "propose_booking", result: T): T => {
-      log("info", "agent_tool_observed", { tool, outcome: result.outcome });
-      return result;
+    const observed = <Args, T extends { outcome: string }>(
+      tool: "identify_patient" | "search_availability" | "propose_booking",
+      work: (args: Args) => Promise<T>,
+    ) => async (args: Args): Promise<T> => {
+      const start = performance.now();
+      try {
+        const result = await work(args);
+        log("info", "agent_tool_observed", {
+          tool, outcome: result.outcome, durationMs: Math.round(performance.now() - start),
+        });
+        return result;
+      } catch (error) {
+        log("error", "agent_tool_failed", {
+          tool, durationMs: Math.round(performance.now() - start), error: errorDetails(error),
+        });
+        throw error;
+      }
     };
     // Slot ids the model may propose: server-issued within this call only.
     const knownSlots = new Map<string, { slot: AppointmentSlot; clinicName: string }>();
@@ -373,18 +388,18 @@ export class ReferralFrontdesk implements VoiceHandler {
       for (const slot of session.offered.slots) knownSlots.set(slot.id, { slot, clinicName: session.offered.clinicName });
     }
     return {
-      identifyPatient: async (args) => {
+      identifyPatient: observed("identify_patient", async (args: IdentifyPatientArgs) => {
         let patient: Patient | null = null;
         if (args.patientNumber !== null) {
           patient = await this.store.patient(`patient_${String(args.patientNumber).padStart(3, "0")}`);
         } else if (args.fullName !== null) {
           const fullName = normalizePatientFullName(args.fullName);
-          if (!fullName) return observed("identify_patient", { outcome: "not_found" as const });
+          if (!fullName) return { outcome: "not_found" as const };
           const matches = await this.store.patientsByFullName(fullName);
-          if (matches.length > 1) return observed("identify_patient", { outcome: "ambiguous" as const });
+          if (matches.length > 1) return { outcome: "ambiguous" as const };
           patient = matches[0] ?? null;
         }
-        if (!patient) return observed("identify_patient", { outcome: "not_found" as const });
+        if (!patient) return { outcome: "not_found" as const };
         const schedulableReferrals = await Promise.all(patient.referrals.filter(isSchedulableReferral)
           .map(async (referral, index) => ({
             option: index + 1,
@@ -392,47 +407,47 @@ export class ReferralFrontdesk implements VoiceHandler {
             clinicName: (await this.store.clinic(referral.destination_clinic_id)).name,
             sourceHospital: referral.source_hospital,
           })));
-        return observed("identify_patient", {
+        return {
           outcome: "found" as const,
           firstName: patient.first_name.trim().replace(/^Demo\s+(?=\S)/i, ""),
           schedulableReferrals,
-        });
-      },
-      searchAvailability: async (preference) => {
+        };
+      }),
+      searchAvailability: observed("search_availability", async (preference: AvailabilityPreference) => {
         if (!session.patientId || !session.selectedReferralId) {
-          return observed("search_availability", { outcome: "no_referral_selected" as const });
+          return { outcome: "no_referral_selected" as const };
         }
         const patient = await this.store.patient(session.patientId);
         const referral = patient?.referrals.find((item) =>
           item.referral_id === session.selectedReferralId && isSchedulableReferral(item));
-        if (!referral) return observed("search_availability", { outcome: "no_referral_selected" as const });
+        if (!referral) return { outcome: "no_referral_selected" as const };
         let windows: AvailabilityWindow[];
         try {
           windows = availabilityWindows(preference, now);
         } catch (error) {
           if (!(error instanceof RangeError)) throw error;
-          return observed("search_availability", { outcome: "date_out_of_range" as const });
+          return { outcome: "date_out_of_range" as const };
         }
         const clinic = await this.store.clinic(referral.destination_clinic_id);
         const slots = await this.store.availability(clinic.id, referral.service, now, windows);
         for (const slot of slots) knownSlots.set(slot.id, { slot, clinicName: clinic.name });
-        return observed("search_availability", {
+        return {
           outcome: "ok" as const, clinicName: clinic.name, service: referral.service,
           slots: slots.map((slot, index) => ({ option: index + 1, slotId: slot.id, localTime: this.describeSlot(slot) })),
-        });
-      },
-      proposeBooking: async ({ slotId }) => {
-        if (session.pending) return observed("propose_booking", { outcome: "confirmation_pending" as const });
+        };
+      }),
+      proposeBooking: observed("propose_booking", async ({ slotId }: ProposeBookingArgs) => {
+        if (session.pending) return { outcome: "confirmation_pending" as const };
         if (!session.patientId || !session.selectedReferralId) {
-          return observed("propose_booking", { outcome: "no_referral_selected" as const });
+          return { outcome: "no_referral_selected" as const };
         }
         const known = knownSlots.get(slotId);
-        if (!known) return observed("propose_booking", { outcome: "unknown_slot" as const });
+        if (!known) return { outcome: "unknown_slot" as const };
         const patient = await this.store.patient(session.patientId);
         const referral = patient?.referrals.find((item) =>
           item.referral_id === session.selectedReferralId && isSchedulableReferral(item));
         if (!referral || referral.destination_clinic_id !== known.slot.clinic_id || referral.service !== known.slot.service) {
-          return observed("propose_booking", { outcome: "no_referral_selected" as const });
+          return { outcome: "no_referral_selected" as const };
         }
         session.pending = {
           request: {
@@ -441,11 +456,11 @@ export class ReferralFrontdesk implements VoiceHandler {
           },
           slot: known.slot, clinicName: known.clinicName, submitted: false,
         };
-        return observed("propose_booking", {
+        return {
           outcome: "proposed" as const, clinicName: known.clinicName,
           service: known.slot.service, localTime: this.describeSlot(known.slot),
-        });
-      },
+        };
+      }),
     };
   }
 

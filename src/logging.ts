@@ -15,7 +15,7 @@ type Event =
   | "relay_call_rejected" | "relay_session_started" | "relay_session_ended"
   | "relay_session_failed" | "relay_input_rejected" | "relay_handoff_ended"
   | "monitor_request_rejected" | "monitor_slots_failed"
-  | "agent_tool_observed";
+  | "agent_tool_observed" | "agent_tool_failed" | "agent_model_call_completed" | "agent_intent_decided";
 type Details = {
   operation?: Operation;
   mode?: "demo" | "cloud" | "referrals" | "referrals-demo";
@@ -31,8 +31,13 @@ type Details = {
   limit?: "process" | "rate" | "concurrency";
   requestsUsed?: number;
   requestsRemaining?: number;
-  tool?: "identify_patient" | "search_availability" | "propose_booking";
+  tool?: "identify_patient" | "search_availability" | "propose_booking" | "referral_intent";
   outcome?: string;
+  model?: string;
+  attempt?: number;
+  toolCalls?: number;
+  intentAction?: "patient_number" | "patient_name" | "referral" | "availability" | "choose_slot"
+    | "confirm_booking" | "decline_booking" | "handoff" | "unsupported" | "clarify" | "booking_proposed";
   error?: ReturnType<typeof errorDetails>;
 };
 
