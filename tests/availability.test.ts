@@ -463,6 +463,63 @@ test("interpreter observation tools are read-only, session-scoped and expose onl
   }
 });
 
+test("the proposal tool stages only server-issued slots behind the deterministic confirmation gate", async (t) => {
+  t.mock.method(console, "log", () => {});
+  const observed: import("../src/referral-interpreter.ts").ProposeBookingResult[] = [];
+  let plan: "guards" | "propose" | "propose_again" = "guards";
+  const interpreter: ReferralInterpreter = {
+    async interpret(context, tools) {
+      assert.ok(tools);
+      if (plan === "guards") {
+        // No patient or referral selected yet, and no slot was ever observed.
+        observed.push(await tools.proposeBooking({ slotId: "slot_invented" }));
+        return { action: "clarify" };
+      }
+      if (plan === "propose") {
+        // Inventing an id fails even with a referral selected; only a slotId
+        // issued in this call (context slots or a fresh search) can be staged.
+        observed.push(await tools.proposeBooking({ slotId: "slot_invented" }));
+        const open = await tools.searchAvailability({ date: null, period: null });
+        assert.ok(open.outcome === "ok");
+        const slot = open.slots[1] ?? open.slots[0];
+        assert.ok(slot);
+        observed.push(await tools.proposeBooking({ slotId: slot.slotId }));
+        return { action: "booking_proposed" };
+      }
+      observed.push(await tools.proposeBooking({ slotId: "slot_invented" }));
+      return { action: "clarify" };
+    },
+  };
+  const f = fixture(interpreter);
+  const booking = t.mock.method(f.store, "book");
+  await f.handler.handle("call", 0, "");
+  const early = await f.handler.handle("call", 1, "Just book me anything");
+  assert.match(early.reply.message, /one request at a time/);
+  assert.deepEqual(observed, [{ outcome: "no_referral_selected" }]);
+  await f.handler.handle("call", 2, f.patient.id);
+  plan = "propose";
+  const proposed = await f.handler.handle("call", 3, "The second one works for me");
+  assert.match(proposed.reply.message, /Say yes to confirm or no to discard/);
+  assert.deepEqual(observed[1], { outcome: "unknown_slot" });
+  const staged = observed[2];
+  assert.ok(staged && staged.outcome === "proposed");
+  assert.equal(staged.clinicName, f.clinic.name);
+  assert.equal(booking.mock.callCount(), 0);
+  const expected = f.slots.filter((slot) => slot.service === f.referral.service)[1];
+  // While the proposal awaits the caller's verified yes, no second proposal can replace it.
+  plan = "propose_again";
+  const held = await f.handler.handle("call", 4, "Could you grab a different time please?");
+  assert.match(held.reply.message, /Say yes to confirm or no to discard/);
+  assert.deepEqual(observed[3], { outcome: "confirmation_pending" });
+  // Only the deterministic gate on the raw transcript triggers the store write.
+  const booked = await f.handler.handle("call", 5, "yes");
+  assert.match(booked.reply.message, /Your demo appointment is booked/);
+  assert.equal(booking.mock.callCount(), 1);
+  const request = booking.mock.calls[0]?.arguments[0];
+  assert.equal(request?.slotId, expected?.id);
+  assert.equal(f.records.get(f.patient.id)?.referrals[0]?.scheduling.appointment_at, expected?.starts_at);
+});
+
 test("invalid or expired date preferences clear offered choices with an explicit refresh prompt", async () => {
   let date = "2027-01-01";
   let clock = Date.parse("2026-11-18T23:50:00-05:00");

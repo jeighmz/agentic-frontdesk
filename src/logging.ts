@@ -31,7 +31,7 @@ type Details = {
   limit?: "process" | "rate" | "concurrency";
   requestsUsed?: number;
   requestsRemaining?: number;
-  tool?: "identify_patient" | "search_availability";
+  tool?: "identify_patient" | "search_availability" | "propose_booking";
   outcome?: string;
   error?: ReturnType<typeof errorDetails>;
 };
@@ -55,7 +55,7 @@ const schemaFields = new Set([
   "next_contact_at", "appointment_at", "is_demo", "demo_dataset", "name", "organization",
   "address", "street", "city", "state", "zip", "services", "hours", "starts_at", "ends_at", "time_zone",
   "booking", "slot_id", "requested_at", "booked_at",
-  "intent", "action", "choice", "patientNumber", "fullName", "date", "period",
+  "intent", "action", "choice", "patientNumber", "fullName", "date", "period", "slotId",
 ]);
 const statusHints: Record<number, string> = {
   400: "Check the dependency request, query/schema, model support, and resource configuration.",

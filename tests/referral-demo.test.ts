@@ -103,6 +103,7 @@ test("memory store bookings share the real ETag booking flow and replay idempote
 test("the demo agent observes through tools and never guesses an intent", async () => {
   const calls: { tool: string; args: unknown }[] = [];
   let identifyOutcome: "found" | "not_found" | "ambiguous" = "found";
+  let proposeOutcome: "proposed" | "unknown_slot" = "proposed";
   const tools: ReferralAgentTools = {
     async identifyPatient(args) {
       calls.push({ tool: "identify_patient", args });
@@ -115,6 +116,12 @@ test("the demo agent observes through tools and never guesses an intent", async 
       return preference.date === "2026-12-25"
         ? { outcome: "date_out_of_range" }
         : { outcome: "ok", clinicName: "Demo Clinic", service: "physical_therapy", slots: [] };
+    },
+    async proposeBooking(args) {
+      calls.push({ tool: "propose_booking", args });
+      return proposeOutcome === "proposed"
+        ? { outcome: "proposed", clinicName: "Demo Clinic", service: "physical_therapy", localTime: "9:30 AM" }
+        : { outcome: proposeOutcome };
     },
   };
   const agent = new DemoReferralAgent();
@@ -135,11 +142,19 @@ test("the demo agent observes through tools and never guesses an intent", async 
     { action: "availability", date: "2026-11-19", period: "morning" });
   assert.deepEqual(await interpret("is there anything on christmas",
     { preference: { date: "2026-12-25", period: null } }), { action: "clarify" });
-  assert.deepEqual(await interpret("the second one works",
-    { slots: [{ option: 1, localTime: "9 AM" }, { option: 2, localTime: "9:30 AM" }] }),
-  { action: "choose_slot", choice: 2 });
+  const offeredSlots = [
+    { option: 1, slotId: "slot_demo_0900", localTime: "9 AM" },
+    { option: 2, slotId: "slot_demo_0930", localTime: "9:30 AM" },
+  ];
+  assert.deepEqual(await interpret("the second one works", { slots: offeredSlots }), { action: "booking_proposed" });
+  assert.deepEqual(calls.at(-1), { tool: "propose_booking", args: { slotId: "slot_demo_0930" } });
+  proposeOutcome = "unknown_slot";
+  assert.deepEqual(await interpret("the second one works", { slots: offeredSlots }), { action: "clarify" });
+  proposeOutcome = "proposed";
+  const beforeOutOfRange = calls.length;
   assert.deepEqual(await interpret("the third one works",
-    { slots: [{ option: 1, localTime: "9 AM" }] }), { action: "clarify" });
+    { slots: [offeredSlots[0]!] }), { action: "clarify" });
+  assert.equal(calls.length, beforeOutOfRange);
   assert.deepEqual(await interpret("I need to reschedule"), { action: "unsupported" });
   assert.deepEqual(await interpret("I have a question about my medication"), { action: "handoff" });
   assert.deepEqual(await interpret("blue bicycle"), { action: "clarify" });
@@ -149,7 +164,7 @@ test("the demo agent observes through tools and never guesses an intent", async 
   assert.deepEqual(await interpret("yes but could it be later", pending), { action: "clarify" });
   assert.deepEqual(await interpret("maybe", pending), { action: "clarify" });
   await assert.rejects(agent.interpret({ ...context, speech: "hello" }), /requires observation tools/);
-  assert.ok(calls.every((call) => ["identify_patient", "search_availability"].includes(call.tool)));
+  assert.ok(calls.every((call) => ["identify_patient", "search_availability", "propose_booking"].includes(call.tool)));
 });
 
 test("an end-to-end synthetic showcase call books through observation, proposal and confirmation", async (t) => {
@@ -179,5 +194,6 @@ test("an end-to-end synthetic showcase call books through observation, proposal 
   const observations = entries.filter((entry) => entry.includes("agent_tool_observed"));
   assert.ok(observations.some((entry) => entry.includes('"tool":"identify_patient"')));
   assert.ok(observations.some((entry) => entry.includes('"tool":"search_availability"')));
+  assert.ok(observations.some((entry) => entry.includes('"tool":"propose_booking"') && entry.includes('"outcome":"proposed"')));
   assert.ok(!observations.join().toLowerCase().includes(patient.first_name.toLowerCase()));
 });
