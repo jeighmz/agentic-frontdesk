@@ -174,8 +174,11 @@ Each phase is independently shippable and reversible.
    store seeded from the demo-data generators plus `DemoReferralAgent`, the
    scripted LLM-free tool-sequence player that drives the same observation
    tools deterministically, with each observation logged as
-   `agent_tool_observed`. The monitor works against the in-memory store
-   exactly as it does against Cosmos.
+   `agent_tool_observed` and each decision as `agent_intent_decided`
+   (`model: "deterministic-demo"`). The Azure loop logs the same trace plus
+   one `agent_model_call_completed` per round trip, carrying the deployment
+   name, attempt number, chosen tool, and duration. The monitor works against
+   the in-memory store exactly as it does against Cosmos.
 2. **Model-proposed bookings.** ✅ Implemented. The agent loop gains
    `propose_booking({ slotId })`, the belt's only session writer: it stages at
    most one `PendingBooking` (fresh `bookingId`, `submitted: false`) and never

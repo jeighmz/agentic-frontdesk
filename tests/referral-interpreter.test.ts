@@ -196,6 +196,39 @@ test("read-only observations feed a bounded agent loop that still ends with one 
   assert.deepEqual(single.requests[0]?.tool_choice, { type: "function", function: { name: "referral_intent" } });
 });
 
+test("the agent loop logs the backend model, each chosen tool and the decided intent without speech", async (t) => {
+  const entries: string[] = [];
+  t.mock.method(console, "log", (entry: string) => entries.push(String(entry)));
+  const { planner } = agentInterpreter([
+    toolCall("identify_patient", { patientNumber: 7, fullName: null }),
+    completion(intent),
+  ]);
+  assert.deepEqual(await planner.interpret(context, fakeTools().tools), intent);
+  const logged = entries.map((entry) => JSON.parse(entry));
+  const modelCalls = logged.filter((entry) => entry.event === "agent_model_call_completed");
+  assert.deepEqual(modelCalls.map((entry) => [entry.model, entry.attempt, entry.tool]), [
+    ["test-deployment", 1, "identify_patient"],
+    ["test-deployment", 2, "referral_intent"],
+  ]);
+  assert.ok(modelCalls.every((entry) => entry.durationMs >= 0));
+  const decided = logged.find((entry) => entry.event === "agent_intent_decided");
+  assert.equal(decided?.model, "test-deployment");
+  assert.equal(decided?.intentAction, "choose_slot");
+  assert.equal(decided?.toolCalls, 1);
+  assert.ok(!entries.join().includes("second appointment"));
+  assert.ok(!entries.join().includes("patientNumber"));
+  // A successful proposal is also a logged decision ending the loop.
+  entries.length = 0;
+  const { planner: proposing } = agentInterpreter([toolCall("propose_booking", { slotId: "slot_demo_0900" })]);
+  assert.deepEqual(await proposing.interpret(context, fakeTools().tools), { action: "booking_proposed" });
+  const proposal = entries.map((entry) => JSON.parse(entry)).find((entry) => entry.event === "agent_intent_decided");
+  assert.equal(proposal?.intentAction, "booking_proposed");
+  assert.equal(proposal?.toolCalls, 1);
+  // Caller speech and tool arguments never reach the logs.
+  assert.ok(!entries.join().includes("second appointment"));
+  assert.ok(!entries.join().includes("slot_demo_0900"));
+});
+
 test("the per-turn budget forces the final model call to the terminal intent", async () => {
   const observations = Array.from({ length: MODEL_REQUEST_LIMITS.perTurn - 1 }, () =>
     toolCall("search_availability", { date: null, period: null }));

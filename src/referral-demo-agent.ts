@@ -3,6 +3,7 @@ import type { AvailabilityPreference } from "./availability.ts";
 import type {
   ReferralAgentTools, ReferralContext, ReferralIntent, ReferralInterpreter,
 } from "./referral-interpreter.ts";
+import { log } from "./logging.ts";
 
 const smallNumbers: Record<string, number> = {
   one: 1, two: 2, three: 3, four: 4, five: 5, six: 6, seven: 7, eight: 8, nine: 9, ten: 10,
@@ -37,6 +38,18 @@ function preferenceFrom(speech: string, context: ReferralContext): AvailabilityP
 export class DemoReferralAgent implements ReferralInterpreter {
   async interpret(context: ReferralContext, tools?: ReferralAgentTools): Promise<ReferralIntent> {
     if (!tools) throw new Error("The demo referral agent requires observation tools");
+    const start = performance.now();
+    const intent = await this.decide(context, tools);
+    // Same trace shape as the Azure interpreter so demo mode shows the agentic
+    // decision; "deterministic-demo" marks that no backend model was called.
+    log("info", "agent_intent_decided", {
+      model: "deterministic-demo", intentAction: intent.action,
+      durationMs: Math.round(performance.now() - start),
+    });
+    return intent;
+  }
+
+  private async decide(context: ReferralContext, tools: ReferralAgentTools): Promise<ReferralIntent> {
     const speech = normalize(context.speech);
     if (context.pendingConfirmation) {
       if (/\b(if|unless|maybe|perhaps|but|instead|later|not sure|other|another|change)\b/.test(speech)) {

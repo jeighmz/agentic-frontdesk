@@ -195,5 +195,15 @@ test("an end-to-end synthetic showcase call books through observation, proposal 
   assert.ok(observations.some((entry) => entry.includes('"tool":"identify_patient"')));
   assert.ok(observations.some((entry) => entry.includes('"tool":"search_availability"')));
   assert.ok(observations.some((entry) => entry.includes('"tool":"propose_booking"') && entry.includes('"outcome":"proposed"')));
+  assert.ok(observations.map((entry) => JSON.parse(entry) as { durationMs: number })
+    .every((entry) => entry.durationMs >= 0));
   assert.ok(!observations.join().toLowerCase().includes(patient.first_name.toLowerCase()));
+  // Each turn's agentic decision is logged with the backend model identifier.
+  const decisions = entries.filter((entry) => entry.includes("agent_intent_decided"))
+    .map((entry) => JSON.parse(entry) as { model: string; intentAction: string });
+  assert.ok(decisions.every((entry) => entry.model === "deterministic-demo"));
+  assert.deepEqual(decisions.map((entry) => entry.intentAction),
+    ["patient_name", "availability", "booking_proposed", "confirm_booking"]);
+  assert.ok(!entries.filter((entry) => entry.includes("agent_intent_decided")).join()
+    .toLowerCase().includes(patient.first_name.toLowerCase()));
 });
