@@ -27,7 +27,7 @@ const agentTraceEvents = new Set([
 ]);
 const MAX_TRACE_EVENTS = 50;
 type Operation = "cosmos.containers.check" | "cosmos.patient.read" | "cosmos.patient.name_query"
-  | "cosmos.clinic.read" | "cosmos.slots.query" | "cosmos.referral.book"
+  | "cosmos.clinic.read" | "cosmos.slots.query" | "cosmos.referral.book" | "cosmos.referral.reschedule"
   | "cosmos.booking.intent" | "cosmos.booking.slot" | "cosmos.booking.finalize" | "cosmos.booking.release"
   | "cosmos.booking.expire" | "azure_openai.referrals.interpret";
 type Event =
@@ -37,7 +37,7 @@ type Event =
   | "llm_request_blocked"
   | "relay_call_rejected" | "relay_session_started" | "relay_session_ended"
   | "relay_session_failed" | "relay_input_rejected" | "relay_handoff_ended"
-  | "monitor_request_rejected" | "monitor_slots_failed"
+  | "monitor_request_rejected" | "monitor_slots_failed" | "monitor_appointments_failed"
   | "agent_tool_observed" | "agent_tool_failed" | "agent_model_call_completed" | "agent_intent_decided"
   | "agent_spoken_reply_rejected";
 type Details = {
@@ -61,7 +61,7 @@ type Details = {
   attempt?: number;
   toolCalls?: number;
   intentAction?: "patient_number" | "patient_name" | "referral" | "availability" | "choose_slot"
-    | "confirm_booking" | "decline_booking" | "handoff" | "unsupported" | "clarify" | "booking_proposed";
+    | "appointment" | "reschedule" | "confirm_booking" | "decline_booking" | "handoff" | "unsupported" | "clarify" | "booking_proposed";
   error?: ReturnType<typeof errorDetails>;
 };
 

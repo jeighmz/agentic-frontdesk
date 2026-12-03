@@ -52,19 +52,29 @@ export class DemoReferralAgent implements ReferralInterpreter {
   private async decide(context: ReferralContext, tools: ReferralAgentTools): Promise<ReferralIntent> {
     const speech = normalize(context.speech);
     if (context.pendingConfirmation) {
+      if (/[?"“”]/.test(context.speech) || /(?:^|\s)'(?:yes|confirm|book it|go ahead)'(?:\s|$)/i.test(context.speech)) {
+        return { action: "clarify" };
+      }
       if (/\b(if|unless|maybe|perhaps|but|instead|later|not sure|other|another|change)\b/.test(speech)) {
         return { action: "clarify" };
       }
-      if (/\b(yes|yeah|yep|sure|confirm|go ahead|book it|sounds good|that works|perfect)\b/.test(speech)
-        && !/\b(no|don't|do not)\b/.test(speech)) {
+      if (/^(?:yes|yeah|yep|sure|confirm|go ahead|book it|reschedule it|sounds good|that works|perfect|yes please|yes that works|yes that works for me|yes that time works for me|yes please book it|yes please reschedule it|sounds good go ahead|sounds good please book it|go ahead and book it)$/.test(speech)) {
         return { action: "confirm_booking" };
       }
       if (/\b(no|nope|don't|do not|decline|never mind)\b/.test(speech)) return { action: "decline_booking" };
       return { action: "clarify" };
     }
-    if (/\b(reschedule|cancel)\b/.test(speech)) return { action: "unsupported" };
+    if (/\bcancel\b/.test(speech)) return { action: "unsupported" };
+    if (/\b(reschedule|move my appointment)\b/.test(speech)) return { action: "reschedule" };
     if (/\b(staff|human|operator|emergency|doctor|nurse|medical|medication|pain|hurt)\b/.test(speech)) {
       return { action: "handoff" };
+    }
+    if (context.appointmentCount > 0 && !context.rescheduling) {
+      const ordinal = /\b(first|second|third)\b/.exec(speech)?.[1];
+      const numbered = /\bappointment (one|two|three|1|2|3)\b/.exec(speech)?.[1];
+      const choice = ordinal ? { first: 1, second: 2, third: 3 }[ordinal]
+        : numbered ? smallNumbers[numbered] ?? Number(numbered) : null;
+      if (choice && choice <= context.appointmentCount) return { action: "appointment", choice };
     }
     if (context.slots.length > 0) {
       const ordinal = /\b(first|second|third)\b/.exec(speech)?.[1];

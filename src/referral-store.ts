@@ -2,6 +2,7 @@ import { CosmosClient, type Container, type SqlQuerySpec } from "@azure/cosmos";
 import { DefaultAzureCredential } from "@azure/identity";
 import { observeOperation } from "./logging.ts";
 import { bookReferral, type BookingRequest, type BookingResult } from "./booking.ts";
+import { rescheduleReferral, type RescheduleRequest, type RescheduleResult } from "./rescheduling.ts";
 import {
   AVAILABILITY_DATASET, availabilityWindowsSchema, slotSchema, type AppointmentSlot, type AvailabilityWindow,
 } from "./availability.ts";
@@ -16,6 +17,28 @@ export interface ReferralStore {
   clinic(id: string): Promise<Clinic>;
   availability(clinicId: string, service: Service, now: number, windows?: AvailabilityWindow[]): Promise<AppointmentSlot[]>;
   book(request: BookingRequest): Promise<BookingResult>;
+  reschedule(request: RescheduleRequest): Promise<RescheduleResult>;
+}
+
+export type UpcomingAppointment = {
+  referralId: string;
+  patient: string;
+  clinicId: string;
+  service: Service;
+  startsAt: string;
+};
+
+export function upcomingAppointments(patients: Patient[], now: number): UpcomingAppointment[] {
+  return patients.flatMap((patient) => patient.referrals.flatMap((referral) => {
+    const time = referral.scheduling.appointment_at;
+    if (referral.status !== "scheduled" || referral.scheduling.status !== "scheduled"
+      || !time || Date.parse(time) <= now) return [];
+    return [{
+      referralId: referral.referral_id,
+      patient: `${patient.first_name.trim().replace(/^Demo\s+(?=\S)/i, "")} ${patient.last_name.trim()}`,
+      clinicId: referral.destination_clinic_id, service: referral.service, startsAt: time,
+    }];
+  })).sort((left, right) => left.startsAt.localeCompare(right.startsAt));
 }
 
 type PatientNameReader = {
@@ -23,6 +46,16 @@ type PatientNameReader = {
     query(query: SqlQuerySpec): { fetchAll(): Promise<{ resources: unknown[] }> };
   };
 };
+
+export async function readUpcomingAppointments(container: PatientNameReader, now: number): Promise<UpcomingAppointment[]> {
+  const result = await container.items.query({
+    query: `SELECT * FROM c WHERE c.is_demo = true AND c.demo_dataset = @dataset
+      AND EXISTS (SELECT VALUE r FROM r IN c.referrals
+        WHERE r.status = "scheduled" AND r.scheduling.status = "scheduled" AND r.scheduling.appointment_at > @now)`,
+    parameters: [{ name: "@dataset", value: DATASET }, { name: "@now", value: new Date(now).toISOString() }],
+  }).fetchAll();
+  return upcomingAppointments(result.resources.map((document) => patientSchema.parse(document)), now);
+}
 
 export async function readPatientsByFullName(container: PatientNameReader, fullName: string): Promise<Patient[]> {
   const name = normalizePatientFullName(fullName);
@@ -167,6 +200,10 @@ export class CosmosReferralStore implements ReferralStore {
     return result.resources.map((document) => slotSchema.parse(document));
   }
 
+  async upcomingAppointments(now: number): Promise<UpcomingAppointment[]> {
+    return readUpcomingAppointments(this.patients, now);
+  }
+
   async listClinics(): Promise<Clinic[]> {
     const result = await this.clinics.items.query({
       query: "SELECT * FROM c WHERE c.is_demo = true AND c.demo_dataset = @dataset",
@@ -177,6 +214,12 @@ export class CosmosReferralStore implements ReferralStore {
 
   async book(request: BookingRequest): Promise<BookingResult> {
     return observeOperation("cosmos.referral.book", () => bookReferral({
+      patients: this.patients, clinics: this.clinics, slots: this.slots,
+    }, request));
+  }
+
+  async reschedule(request: RescheduleRequest): Promise<RescheduleResult> {
+    return observeOperation("cosmos.referral.reschedule", () => rescheduleReferral({
       patients: this.patients, clinics: this.clinics, slots: this.slots,
     }, request));
   }

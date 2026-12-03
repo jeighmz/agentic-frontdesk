@@ -9,13 +9,15 @@ import { MemoryReferralStore, seededMemoryReferralStore } from "./memory-referra
 import { ReferralFrontdesk } from "./referral-frontdesk.ts";
 import { AzureReferralInterpreter } from "./referral-interpreter.ts";
 import { DemoReferralAgent } from "./referral-demo-agent.ts";
-import { CallMonitor, cacheSlots, createMonitorRouter, type CallContext, type SlotsView } from "./monitor.ts";
+import { CallMonitor, cacheAppointments, cacheSlots, createMonitorRouter, type AppointmentsView, type CallContext, type SlotsView } from "./monitor.ts";
+import { CLINIC_TIME_ZONE } from "./referral-models.ts";
 import type { Config } from "./config.ts";
 import type { VoiceHandler } from "./domain.ts";
 
 type Services = {
   frontdesk: VoiceHandler;
   slots: SlotsView;
+  appointments?: AppointmentsView;
   contextOf?: (callId: string) => CallContext | null;
   close(): Promise<void>;
 };
@@ -40,22 +42,36 @@ async function initialize(config: Config): Promise<Services> {
     const interpreter = config.referrals.openai ? new AzureReferralInterpreter(config.referrals.openai)
       : config.MODE === "referrals-demo" ? new DemoReferralAgent() : undefined;
     let clinicNames: { at: number; names: Map<string, string> } | null = null;
-    const slots: SlotsView = async () => {
+    const getClinicNames = async () => {
       const now = Date.now();
       if (!clinicNames || now - clinicNames.at > 5 * 60_000) {
         const clinics = await store.listClinics();
         clinicNames = { at: now, names: new Map(clinics.map((clinic) => [clinic.id, clinic.name])) };
       }
-      const names = clinicNames.names;
+      return clinicNames.names;
+    };
+    const slots: SlotsView = async () => {
+      const now = Date.now();
+      const names = await getClinicNames();
       return (await store.upcomingSlots(now)).map((slot) => ({
         id: slot.id, clinic: names.get(slot.clinic_id) ?? slot.clinic_id, clinicId: slot.clinic_id,
         service: slot.service,
         startsAt: slot.starts_at, endsAt: slot.ends_at, timeZone: slot.time_zone, status: slot.status,
       }));
     };
-    const referralFrontdesk = new ReferralFrontdesk(store, Date.now, interpreter);
+    const appointments: AppointmentsView = async () => {
+      const names = await getClinicNames();
+      return (await store.upcomingAppointments(Date.now())).map((appointment) => {
+        const clinic = names.get(appointment.clinicId);
+        if (!clinic) throw new Error("Upcoming appointment references an unknown clinic");
+        return { ...appointment, clinic, timeZone: CLINIC_TIME_ZONE };
+      });
+    };
+    const referralFrontdesk = new ReferralFrontdesk(
+      store, Date.now, interpreter, config.referrals.REFERRAL_CONVERSATION_CONTEXT_ENABLED,
+    );
     return {
-      frontdesk: referralFrontdesk, slots: cacheSlots(slots),
+      frontdesk: referralFrontdesk, slots: cacheSlots(slots), appointments: cacheAppointments(appointments),
       contextOf: (callId) => referralFrontdesk.context(callId),
       close: async () => {
         if (store instanceof CosmosReferralStore) store.close();
@@ -91,7 +107,7 @@ const config = readConfig(process.env);
 const services = await initialize(config);
 const monitor = config.MONITOR_TOKEN ? new CallMonitor() : null;
 const frontdesk = monitor ? monitor.wrap(services.frontdesk, services.contextOf) : services.frontdesk;
-const monitorRouter = monitor ? createMonitorRouter(config.MONITOR_TOKEN, monitor, services.slots) : undefined;
+const monitorRouter = monitor ? createMonitorRouter(config.MONITOR_TOKEN, monitor, services.slots, services.appointments) : undefined;
 const relay = config.VOICE_TRANSPORT === "relay"
   ? new ConversationRelay(config, frontdesk, undefined, monitor ? (callId, by) => monitor.endCall(callId, by) : undefined)
   : undefined;

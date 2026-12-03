@@ -32,6 +32,7 @@ const context: ReferralContext = {
   speech: "The second appointment works for me.",
   localDate: "2026-11-18", timeZone: "America/New_York",
   patientSelected: true, referralSelected: true, referralCount: 1,
+  appointmentCount: 0, rescheduling: false,
   preference: { date: null, period: null },
   pendingConfirmation: null,
   slots: [

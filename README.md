@@ -162,6 +162,19 @@ additionally set `REFERRAL_AI_ENABLED=true` with `AZURE_OPENAI_ENDPOINT` and
 `AZURE_OPENAI_DEPLOYMENT` (Entra sign-in as in referral mode); the Azure
 interpreter then replaces the scripted agent.
 
+For the first opt-in conversational context improvements, set
+`REFERRAL_CONVERSATION_CONTEXT_ENABLED=true` in either referral mode. After a
+prompt for a demo patient number, a bare number such as "52" can select that
+patient when no other choices are active. A bare number alongside referral or
+appointment choices instead asks for clarification. "Who am I?" and "Can you
+tell me who I am?" report the selected fictional patient, not a verified
+identity. Availability for a patient with no active referrals explains that
+prerequisite. Selected demo patients are also addressed by first name in
+clarifications and other conversational follow-ups; the name is scoped to the
+call and cleared when switching patients. It does not verify who is calling.
+These behaviors are disabled by default; broader conversational repair and
+confirmation-email answers are not implemented.
+
 With `MONITOR_TOKEN` set, the observability dashboard at
 `PUBLIC_BASE_URL/monitor?token=<MONITOR_TOKEN>` shows live transcripts, the
 identified fictional patient, and the in-memory slot inventory, exactly as it
@@ -412,8 +425,9 @@ continues to work as before.
 - With multiple active referrals, say **"referral one"** or **"referral two"**
   after hearing the choices.
 - Active states are `pending_contact`, `contacted`, `scheduling`, and
-  `unable_to_reach`. Already scheduled, declined, or completed referrals are
-  excluded. A patient may have no active referrals; try another demo number.
+  `unable_to_reach`. Already scheduled referrals are excluded from new booking,
+  but future scheduled appointments can be rescheduled. Declined and completed
+  referrals are excluded.
 - Say **"availability"** to refresh, another patient number or fictional full
   name to switch patients, or **"staff"** to use the configured handoff.
 - Say **"book option one"**, **"book option two"**, or **"option three"** using
@@ -432,9 +446,14 @@ continues to work as before.
   goodbye and hangup. Say **"yes"** to continue with another referral lookup, or
   give the next fictional patient name/number directly. These follow-up yes/no
   answers do not trigger another booking or model request.
-- Rescheduling and cancellation of an existing appointment are not implemented.
-  Before confirmation, **"no"** discards the unsubmitted proposal; after booking,
-  it declines further help. Neither response cancels a booked appointment.
+- To reschedule on this call or a later call, say **"reschedule"** and identify
+  the demo patient if needed. If multiple upcoming appointments exist, choose an
+  offered appointment number, then an offered replacement time. The agent reads
+  both times and asks for a separate confirmation; **"no"** leaves the original
+  appointment unchanged. Rescheduling accepts a bounded set of explicit approvals
+  such as **"yes"**, **"yeah"**, and **"sounds good"**; other answers repeat the
+  confirmation. Past and completed appointments are not eligible.
+  Cancellation of an existing appointment is not implemented.
 
 The voice service and seeders require **Cosmos DB Built-in Data Contributor**
 data-plane access to this database, using `DefaultAzureCredential` as above.
@@ -468,6 +487,17 @@ again. It never creates a different booking. There is no background recovery
 worker; use staff assistance if the operation keeps failing. Expired, unclaimed
 slots with pending intents are conditionally blocked before releasing the intent,
 so a delayed duplicate request cannot claim them afterward.
+
+Rescheduling uses a separate durable `scheduling.rescheduling` intent after
+the caller confirms. The replacement slot is claimed before the referral is
+updated; only then is a previously owned original slot released. Conditional
+writes and retries protect against concurrent callers. A later call choosing
+an appointment with an unfinished confirmed change resumes that same change;
+the system does not claim the original is unchanged when the outcome is
+uncertain. Seeded scheduled referrals without booking ownership can also move:
+their recorded appointment time is updated, but no original slot is released
+because there is no ownership to verify. This is synthetic data, not an
+integration with an external scheduling system.
 
 **Do not rerun `seed:demo` or manually reset patient/slot records while testing
 bookings.** Patient upserts overwrite referral/booking state. The create-only
@@ -532,7 +562,8 @@ Selecting a time only proposes it. Simple **"yes"** / **"confirm"** and **"no"**
 responses are handled locally. With referral AI enabled, other responses are
 classified against the single pending appointment: **"sounds good, please book
 it"** can approve it, while **"please don't book that"** discards an unsubmitted
-proposal. Questions, uncertainty, conditional approvals, and requests to change
+booking proposal. Rescheduling approvals use the bounded local phrases above,
+not model approval. Questions, uncertainty, conditional approvals, and requests to change
 the time repeat the confirmation without making changes. Confirmation cannot
 select a different slot or act without a pending proposal. A rejection after an
 uncertain write cannot undo or claim to undo that write. Existing booking
@@ -729,11 +760,15 @@ Set `MONITOR_TOKEN` (at least 16 characters) to enable a read-only dashboard at
   identified on the selected call, the panel automatically narrows to that
   referral's clinic and service (with a "show all" toggle), and the call list
   shows the identified demo patient's name.
+- **Upcoming booked appointments**: in referral modes, all future scheduled
+  demo referrals, including seeded appointments, are shown separately from
+  the limited slot list. A reschedule replaces the current entry; past and
+  moved-away appointments are not retained as history.
 
-The page polls `/monitor/api/state` every 2.5 seconds; slot results are cached
-server-side for 10 seconds so polling does not hammer Cosmos, and monitor reads
-are not written to the operational log (only `monitor_slots_failed` failures
-are). All `/monitor` routes
+The page polls `/monitor/api/state` every 2.5 seconds; slot and appointment
+results are cached server-side for 10 seconds so polling does not hammer
+Cosmos. Monitor reads are not written to the operational log; failures log
+`monitor_slots_failed` or `monitor_appointments_failed`. All `/monitor` routes
 require the token via the `?token=` query or an `Authorization: Bearer` header
 and return 401 otherwise; leaving `MONITOR_TOKEN` empty disables the routes
 entirely. The dashboard displays synthetic demo data only, but treat the token

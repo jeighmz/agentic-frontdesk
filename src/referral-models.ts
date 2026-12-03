@@ -28,18 +28,28 @@ const addressSchema = z.object({
   state: z.literal("NY"),
   zip: z.string().regex(/^\d{5}$/),
 });
+const bookingSchema = z.object({
+  id: z.uuid(),
+  slot_id: z.string().min(1),
+  clinic_id: z.string(),
+  requested_at: z.iso.datetime(),
+  state: z.enum(["pending", "confirmed"]),
+});
 const schedulingSchema = z.object({
   contact_attempts: z.number().int().min(0).max(10),
   last_contact_at: z.iso.datetime().nullable(),
   next_contact_at: z.iso.datetime().nullable(),
   appointment_at: z.iso.datetime().nullable(),
   status: schedulingStatusSchema,
-  booking: z.object({
+  booking: bookingSchema.optional(),
+  rescheduling: z.object({
     id: z.uuid(),
     slot_id: z.string().min(1),
-    clinic_id: z.string(),
+    clinic_id: z.string().regex(/^clinic_\d{3}$/),
     requested_at: z.iso.datetime(),
-    state: z.enum(["pending", "confirmed"]),
+    original_appointment_at: z.iso.datetime(),
+    original_booking: bookingSchema.nullable(),
+    state: z.enum(["pending", "committed"]),
   }).optional(),
 });
 const referralSchema = z.object({

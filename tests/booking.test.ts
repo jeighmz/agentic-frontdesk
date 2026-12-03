@@ -5,6 +5,7 @@ import { generateAvailability } from "../src/availability.ts";
 import { bookReferral, type BookingRequest } from "../src/booking.ts";
 import { generateClinics, generatePatients } from "../src/scripts/demo-data.ts";
 import { memoryBookingDocuments } from "./test-support/booking-documents.ts";
+import { rescheduleReferral } from "../src/rescheduling.ts";
 
 const asOf = "2026-11-18T23:00:00.000Z";
 const now = Date.parse(asOf);
@@ -242,4 +243,217 @@ test("referral changes after a slot claim remain uncertain instead of reporting 
   await assert.rejects(bookReferral(f.documents, f.request, () => now), /needs staff review/);
   assert.equal(f.storedSlot(f.slot.id, f.clinic.id).booking?.id, f.request.bookingId);
   assert.equal(f.storedPatient(f.patient.id).referrals[0]?.scheduling.booking?.state, "pending");
+});
+
+test("rescheduling moves an owned appointment exactly once and releases its original slot", async () => {
+  const f = fixture();
+  await bookReferral(f.documents, f.request, () => now);
+  const replacement = f.slots[1];
+  assert.ok(replacement);
+  const request = {
+    rescheduleId: randomUUID(), patientId: f.patient.id, referralId: f.referral.referral_id,
+    clinicId: f.clinic.id, slotId: replacement.id, originalAppointmentAt: f.slot.starts_at,
+    originalBookingId: f.request.bookingId, originalSlotId: f.slot.id,
+  };
+  assert.equal((await rescheduleReferral(f.documents, request, () => now)).status, "rescheduled");
+  assert.equal(f.storedSlot(f.slot.id, f.clinic.id).status, "available");
+  assert.equal(f.storedSlot(replacement.id, f.clinic.id).booking?.id, request.rescheduleId);
+  assert.equal(f.storedPatient(f.patient.id).referrals[0]?.scheduling.appointment_at, replacement.starts_at);
+  assert.equal(f.storedPatient(f.patient.id).referrals[0]?.scheduling.rescheduling, undefined);
+  const writes = f.writes.length;
+  assert.equal((await rescheduleReferral(f.documents, request, () => now)).status, "rescheduled");
+  assert.equal(f.writes.length, writes);
+});
+
+test("seeded scheduled appointments can move without releasing an unowned slot", async () => {
+  const f = fixture();
+  const patient = structuredClone(f.patient);
+  patient.referrals[0]!.status = "scheduled";
+  patient.referrals[0]!.scheduling.status = "scheduled";
+  patient.referrals[0]!.scheduling.appointment_at = f.slot.starts_at;
+  const memory = memoryBookingDocuments([f.clinic], [patient], f.slots);
+  const replacement = f.slots[1];
+  assert.ok(replacement);
+  const request = {
+    rescheduleId: randomUUID(), patientId: patient.id, referralId: f.referral.referral_id,
+    clinicId: f.clinic.id, slotId: replacement.id, originalAppointmentAt: f.slot.starts_at,
+    originalBookingId: null, originalSlotId: null,
+  };
+  assert.equal((await rescheduleReferral(memory.documents, request, () => now)).status, "rescheduled");
+  assert.equal(memory.storedSlot(f.slot.id, f.clinic.id).status, "available");
+  assert.equal(memory.storedPatient(patient.id).referrals[0]?.scheduling.appointment_at, replacement.starts_at);
+  assert.equal(memory.writes.filter((write) => write.container === "slots").length, 1);
+});
+
+test("a legacy appointment cannot be rescheduled to the same instant under a different timestamp format", async () => {
+  const f = fixture();
+  const patient = structuredClone(f.patient);
+  patient.referrals[0]!.status = "scheduled";
+  patient.referrals[0]!.scheduling.status = "scheduled";
+  patient.referrals[0]!.scheduling.appointment_at = f.slot.starts_at.replace(".000Z", "Z");
+  assert.notEqual(patient.referrals[0]!.scheduling.appointment_at, f.slot.starts_at);
+  const memory = memoryBookingDocuments([f.clinic], [patient], f.slots);
+  const result = await rescheduleReferral(memory.documents, {
+    rescheduleId: randomUUID(), patientId: patient.id, referralId: f.referral.referral_id,
+    clinicId: f.clinic.id, slotId: f.slot.id, originalAppointmentAt: patient.referrals[0]!.scheduling.appointment_at,
+    originalBookingId: null, originalSlotId: null,
+  }, () => now);
+  assert.equal(result.status, "slot_unavailable");
+  assert.equal(memory.writes.length, 0);
+});
+
+test("interrupted rescheduling converges without losing the original or duplicating the replacement", async () => {
+  for (const stage of ["intent", "claim", "commit", "release", "cleanup"] as const) {
+    for (const phase of ["before", "after"] as const) {
+      const f = fixture();
+      await bookReferral(f.documents, f.request, () => now);
+      const replacement = f.slots[1];
+      assert.ok(replacement);
+      const request = {
+        rescheduleId: randomUUID(), patientId: f.patient.id, referralId: f.referral.referral_id,
+        clinicId: f.clinic.id, slotId: replacement.id, originalAppointmentAt: f.slot.starts_at,
+        originalBookingId: f.request.bookingId, originalSlotId: f.slot.id,
+      };
+      let failed = false;
+      f.setHook((event) => {
+        const matches = stage === "intent" ? event.operations.some((op) => op.op === "add" && op.path.endsWith("/rescheduling"))
+          : stage === "claim" ? event.container === "slots" && event.id === replacement.id
+            : stage === "commit" ? event.operations.some((op) => op.path.endsWith("/rescheduling/state"))
+              : stage === "release" ? event.container === "slots" && event.id === f.slot.id
+                : event.operations.some((op) => op.op === "remove" && op.path.endsWith("/rescheduling"));
+        if (!failed && matches && event.phase === phase) {
+          failed = true;
+          throw new Error("Interrupted rescheduling");
+        }
+      });
+      await assert.rejects(rescheduleReferral(f.documents, request, () => now), /Interrupted rescheduling/, `${stage}/${phase}`);
+      f.setHook(undefined);
+      assert.equal((await rescheduleReferral(f.documents, request, () => now)).status, "rescheduled", `${stage}/${phase}`);
+      assert.equal(f.storedSlot(f.slot.id, f.clinic.id).status, "available");
+      assert.equal(f.storedSlot(replacement.id, f.clinic.id).booking?.id, request.rescheduleId);
+      assert.equal(f.storedPatient(f.patient.id).referrals[0]?.scheduling.appointment_at, replacement.starts_at);
+    }
+  }
+});
+
+test("competing reschedules cannot move one appointment twice", async () => {
+  const f = fixture();
+  await bookReferral(f.documents, f.request, () => now);
+  const [first, second] = f.slots.slice(1, 3);
+  assert.ok(first && second);
+  const request = {
+    rescheduleId: randomUUID(), patientId: f.patient.id, referralId: f.referral.referral_id,
+    clinicId: f.clinic.id, slotId: first.id, originalAppointmentAt: f.slot.starts_at,
+    originalBookingId: f.request.bookingId, originalSlotId: f.slot.id,
+  };
+  const results = await Promise.all([
+    rescheduleReferral(f.documents, request, () => now),
+    rescheduleReferral(f.documents, { ...request, rescheduleId: randomUUID(), slotId: second.id }, () => now),
+  ]);
+  assert.equal(results.filter((result) => result.status === "rescheduled").length, 1);
+  assert.equal([first, second].filter((slot) => f.storedSlot(slot.id, f.clinic.id).status === "booked").length, 1);
+});
+
+test("duplicate concurrent rescheduling requests converge on one completed move", async () => {
+  const f = fixture();
+  await bookReferral(f.documents, f.request, () => now);
+  const replacement = f.slots[1];
+  assert.ok(replacement);
+  const request = {
+    rescheduleId: randomUUID(), patientId: f.patient.id, referralId: f.referral.referral_id,
+    clinicId: f.clinic.id, slotId: replacement.id, originalAppointmentAt: f.slot.starts_at,
+    originalBookingId: f.request.bookingId, originalSlotId: f.slot.id,
+  };
+  const results = await Promise.all([
+    rescheduleReferral(f.documents, request, () => now),
+    rescheduleReferral(f.documents, request, () => now),
+  ]);
+  assert.ok(results.every((result) => result.status === "rescheduled"));
+  assert.equal(f.storedSlot(f.slot.id, f.clinic.id).status, "available");
+  assert.equal(f.storedSlot(replacement.id, f.clinic.id).booking?.id, request.rescheduleId);
+});
+
+test("unavailable, expired and stale reschedule requests preserve the original appointment", async () => {
+  const f = fixture();
+  await bookReferral(f.documents, f.request, () => now);
+  const replacement = f.slots[1];
+  assert.ok(replacement);
+  const request = {
+    rescheduleId: randomUUID(), patientId: f.patient.id, referralId: f.referral.referral_id,
+    clinicId: f.clinic.id, slotId: replacement.id, originalAppointmentAt: f.slot.starts_at,
+    originalBookingId: f.request.bookingId, originalSlotId: f.slot.id,
+  };
+  assert.equal((await rescheduleReferral(f.documents, request, () => Date.parse(f.slot.starts_at))).status, "appointment_changed");
+  assert.equal((await rescheduleReferral(f.documents, { ...request, originalAppointmentAt: replacement.starts_at }, () => now)).status,
+    "appointment_changed");
+  const item = f.documents.slots.item(replacement.id, f.clinic.id);
+  const { etag } = await item.read();
+  assert.ok(etag);
+  await item.patch([{ op: "replace", path: "/status", value: "blocked" }],
+    { accessCondition: { type: "IfMatch", condition: etag } });
+  assert.equal((await rescheduleReferral(f.documents, request, () => now)).status, "slot_unavailable");
+  assert.equal(f.storedSlot(f.slot.id, f.clinic.id).booking?.id, f.request.bookingId);
+  assert.equal(f.storedPatient(f.patient.id).referrals[0]?.scheduling.appointment_at, f.slot.starts_at);
+});
+
+test("two appointments racing for one replacement retain the losing original", async () => {
+  const f = fixture();
+  const otherOriginal = f.slots[1];
+  const replacement = f.slots[2];
+  assert.ok(otherOriginal && replacement);
+  const otherBooking = { ...f.request, patientId: f.other.id, bookingId: randomUUID(), slotId: otherOriginal.id };
+  await bookReferral(f.documents, f.request, () => now);
+  await bookReferral(f.documents, otherBooking, () => now);
+  const first = {
+    rescheduleId: randomUUID(), patientId: f.patient.id, referralId: f.referral.referral_id,
+    clinicId: f.clinic.id, slotId: replacement.id, originalAppointmentAt: f.slot.starts_at,
+    originalBookingId: f.request.bookingId, originalSlotId: f.slot.id,
+  };
+  const second = {
+    ...first, rescheduleId: randomUUID(), patientId: f.other.id,
+    originalAppointmentAt: otherOriginal.starts_at, originalBookingId: otherBooking.bookingId, originalSlotId: otherOriginal.id,
+  };
+  const results = await Promise.all([
+    rescheduleReferral(f.documents, first, () => now), rescheduleReferral(f.documents, second, () => now),
+  ]);
+  assert.equal(results.filter((result) => result.status === "rescheduled").length, 1);
+  assert.equal(results.filter((result) => result.status === "slot_unavailable").length, 1);
+  const loser = results[0]?.status === "slot_unavailable" ? first : second;
+  assert.equal(f.storedSlot(loser.originalSlotId!, f.clinic.id).booking?.id, loser.originalBookingId);
+  assert.equal(f.storedPatient(loser.patientId).referrals[0]?.scheduling.appointment_at, loser.originalAppointmentAt);
+});
+
+test("expired replacement cleanup fences a delayed duplicate claim", async () => {
+  const f = fixture();
+  await bookReferral(f.documents, f.request, () => now);
+  const replacement = f.slots[1];
+  assert.ok(replacement);
+  const request = {
+    rescheduleId: randomUUID(), patientId: f.patient.id, referralId: f.referral.referral_id,
+    clinicId: f.clinic.id, slotId: replacement.id, originalAppointmentAt: f.slot.starts_at,
+    originalBookingId: f.request.bookingId, originalSlotId: f.slot.id,
+  };
+  const entered = Promise.withResolvers<void>();
+  const resume = Promise.withResolvers<void>();
+  let paused = false;
+  f.setHook(async (event) => {
+    if (!paused && event.phase === "before" && event.container === "slots" && event.id === replacement.id
+      && event.operations.some((operation) => operation.path === "/booking")) {
+      paused = true;
+      entered.resolve();
+      await resume.promise;
+    }
+  });
+  const delayed = rescheduleReferral(f.documents, request, () => now);
+  await entered.promise;
+  try {
+    assert.equal((await rescheduleReferral(f.documents, request, () => Date.parse(replacement.starts_at))).status,
+      "slot_unavailable");
+  } finally {
+    resume.resolve();
+  }
+  assert.notEqual((await delayed).status, "rescheduled");
+  assert.equal(f.storedSlot(replacement.id, f.clinic.id).status, "blocked");
+  assert.equal(f.storedSlot(f.slot.id, f.clinic.id).booking?.id, f.request.bookingId);
+  assert.equal(f.storedPatient(f.patient.id).referrals[0]?.scheduling.appointment_at, f.slot.starts_at);
 });
