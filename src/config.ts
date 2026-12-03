@@ -50,6 +50,8 @@ export function readConfig(env: NodeJS.ProcessEnv) {
   const base = shared.parse(env);
   const referralAI = z.object({
     REFERRAL_AI_ENABLED: z.enum(["true", "false"]).default("false").transform((value) => value === "true"),
+    REFERRAL_CONVERSATION_CONTEXT_ENABLED: z.enum(["true", "false"]).default("false")
+      .transform((value) => value === "true"),
   });
   const referralOpenAI = (enabled: boolean) => enabled ? azureOpenAI.extend({
     AZURE_OPENAI_API_VERSION: z.string().min(1).default("2024-10-21"),

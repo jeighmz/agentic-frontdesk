@@ -5,7 +5,10 @@ import { once } from "node:events";
 import type { AddressInfo } from "node:net";
 import { createApp } from "../src/app.ts";
 import { readConfig } from "../src/config.ts";
-import { CallMonitor, cacheSlots, createMonitorRouter, MONITOR_LIMITS, type MonitorSlot, type SlotsView } from "../src/monitor.ts";
+import {
+  CallMonitor, cacheSlots, createMonitorRouter, MONITOR_LIMITS,
+  type AppointmentsView, type MonitorAppointment, type MonitorSlot, type SlotsView,
+} from "../src/monitor.ts";
 import { errorDetails, log } from "../src/logging.ts";
 import type { VoiceHandler } from "../src/domain.ts";
 
@@ -23,12 +26,12 @@ function echoHandler(overrides: Partial<{ transfer: boolean; end: boolean }> = {
   };
 }
 
-async function fixture(t: test.TestContext, slots: SlotsView, handler: VoiceHandler = echoHandler()) {
+async function fixture(t: test.TestContext, slots: SlotsView, handler: VoiceHandler = echoHandler(), appointments?: AppointmentsView) {
   const monitor = new CallMonitor();
   const config = readConfig({
     PUBLIC_BASE_URL: "https://voice.example.com", TWILIO_AUTH_TOKEN: "synthetic-token", MONITOR_TOKEN: TOKEN,
   });
-  const app = createApp(config, monitor.wrap(handler), undefined, createMonitorRouter(TOKEN, monitor, slots));
+  const app = createApp(config, monitor.wrap(handler), undefined, createMonitorRouter(TOKEN, monitor, slots, appointments));
   const server = createServer(app);
   server.listen(0, "127.0.0.1");
   await once(server, "listening");
@@ -126,6 +129,29 @@ test("slot lookup failures degrade to slots: null without hiding transcripts", a
   const state = await response.json() as { slots: null; calls: unknown[] };
   assert.equal(state.slots, null);
   assert.equal(state.calls.length, 1);
+});
+
+test("monitor exposes booked appointments separately and isolates lookup failures", async (t) => {
+  const appointments: MonitorAppointment[] = [{
+    referralId: "ref_0001", patient: "Demo Patient", clinic: "Demo Clinic", service: "physical_therapy",
+    startsAt: "2026-12-20T15:00:00.000Z", timeZone: "America/New_York",
+  }];
+  const f = await fixture(t, async () => { throw new Error("slots down"); }, echoHandler(), async () => appointments);
+  const state = await (await fetch(`${f.origin}/monitor/api/state?token=${TOKEN}`)).json() as {
+    slots: null; appointments: MonitorAppointment[];
+  };
+  assert.equal(state.slots, null);
+  assert.deepEqual(state.appointments, appointments);
+  const page = await (await fetch(`${f.origin}/monitor?token=${TOKEN}`)).text();
+  assert.match(page, /Upcoming Booked Appointments/);
+  assert.match(page, /data\.appointments/);
+
+  const failed = await fixture(t, async () => demoSlots, echoHandler(), async () => { throw new Error("appointments down"); });
+  const partial = await (await fetch(`${failed.origin}/monitor/api/state?token=${TOKEN}`)).json() as {
+    slots: MonitorSlot[]; appointments: null;
+  };
+  assert.deepEqual(partial.slots, demoSlots);
+  assert.equal(partial.appointments, null);
 });
 
 test("cached slot views coalesce polls, expire after the TTL and never cache failures", async () => {

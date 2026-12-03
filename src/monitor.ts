@@ -16,20 +16,37 @@ export type MonitorSlot = {
   status: "available" | "booked" | "blocked";
 };
 export type SlotsView = () => Promise<MonitorSlot[]>;
+export type MonitorAppointment = {
+  referralId: string;
+  patient: string;
+  clinic: string;
+  service: string;
+  startsAt: string;
+  timeZone: string;
+};
+export type AppointmentsView = () => Promise<MonitorAppointment[]>;
 export type CallContext = { patient: string | null; clinicId: string | null; service: string | null };
 
 // Dashboard polling must not translate 1:1 into dependency queries.
-export function cacheSlots(view: SlotsView, ttlMs = 10_000, now: () => number = Date.now): SlotsView {
-  let cached: { at: number; slots: MonitorSlot[] } | null = null;
-  let pending: Promise<MonitorSlot[]> | null = null;
+function cacheView<T>(view: () => Promise<T>, ttlMs: number, now: () => number): () => Promise<T> {
+  let cached: { at: number; value: T } | null = null;
+  let pending: Promise<T> | null = null;
   return async () => {
-    if (cached && now() - cached.at < ttlMs) return cached.slots;
-    pending ??= view().then((slots) => {
-      cached = { at: now(), slots };
-      return slots;
+    if (cached && now() - cached.at < ttlMs) return cached.value;
+    pending ??= view().then((value) => {
+      cached = { at: now(), value };
+      return value;
     }).finally(() => { pending = null; });
     return pending;
   };
+}
+
+export function cacheSlots(view: SlotsView, ttlMs = 10_000, now: () => number = Date.now): SlotsView {
+  return cacheView(view, ttlMs, now);
+}
+
+export function cacheAppointments(view: AppointmentsView, ttlMs = 10_000, now: () => number = Date.now): AppointmentsView {
+  return cacheView(view, ttlMs, now);
 }
 
 type MonitorTurn = {
@@ -135,7 +152,7 @@ export class CallMonitor {
   }
 }
 
-export function createMonitorRouter(token: string, monitor: CallMonitor, slots: SlotsView): express.Router {
+export function createMonitorRouter(token: string, monitor: CallMonitor, slots: SlotsView, appointments?: AppointmentsView): express.Router {
   const expected = Buffer.from(token);
   const router = express.Router();
   router.use((request, response, next) => {
@@ -155,12 +172,21 @@ export function createMonitorRouter(token: string, monitor: CallMonitor, slots: 
   });
   router.get("/api/state", async (_request, response) => {
     const state = { generatedAt: new Date().toISOString(), syntheticDataOnly: true, calls: monitor.snapshot() };
+    let slotResults: MonitorSlot[] | null = null;
+    let appointmentResults: MonitorAppointment[] | null = null;
     try {
-      response.json({ ...state, slots: await slots() });
+      slotResults = await slots();
     } catch (error) {
       log("error", "monitor_slots_failed", { error: errorDetails(error) });
-      response.json({ ...state, slots: null });
     }
+    if (appointments) {
+      try {
+        appointmentResults = await appointments();
+      } catch (error) {
+        log("error", "monitor_appointments_failed", { error: errorDetails(error) });
+      }
+    }
+    response.json({ ...state, slots: slotResults, appointments: appointmentResults });
   });
   return router;
 }
@@ -232,7 +258,7 @@ const PAGE = `<!doctype html>
 <main>
   <section><h2>Calls</h2><div id="calls" class="scroll"></div></section>
   <section><h2>Transcript</h2><div id="transcript" class="scroll"></div></section>
-  <section><h2>Appointment Slots</h2><div id="slot-filter" class="filter-note"></div><div id="slots" class="scroll"></div></section>
+  <section><h2>Upcoming Booked Appointments</h2><div id="appointments" class="scroll"></div><h2>Appointment Slots</h2><div id="slot-filter" class="filter-note"></div><div id="slots" class="scroll"></div></section>
 </main>
 <script>
 (() => {
@@ -240,7 +266,7 @@ const PAGE = `<!doctype html>
   const token = new URLSearchParams(location.search).get("token") ?? "";
   let selected = null;
   let showAllSlots = false;
-  let data = { calls: [], slots: [] };
+  let data = { calls: [], slots: [], appointments: null };
 
   const el = (tag, className, text) => {
     const node = document.createElement(tag);
@@ -363,7 +389,26 @@ const PAGE = `<!doctype html>
     box.append(table);
   }
 
-  function render() { renderCalls(); renderTranscript(); renderSlots(); }
+  function renderAppointments() {
+    const box = document.getElementById("appointments");
+    box.replaceChildren();
+    if (data.appointments === null) { box.append(el("div", "empty", "Appointment lookup unavailable.")); return; }
+    if (!data.appointments.length) { box.append(el("div", "empty", "No upcoming booked appointments.")); return; }
+    const table = el("table");
+    const head = el("tr");
+    for (const column of ["Time", "Patient", "Service"]) head.append(el("th", null, column));
+    table.append(head);
+    for (const appointment of data.appointments) {
+      const row = el("tr");
+      const when = el("td");
+      when.append(el("div", null, slotFmt(appointment.startsAt, appointment.timeZone)), el("div", "clinic", appointment.clinic));
+      row.append(when, el("td", null, appointment.patient), el("td", null, appointment.service.replaceAll("_", " ")));
+      table.append(row);
+    }
+    box.append(table);
+  }
+
+  function render() { renderCalls(); renderTranscript(); renderAppointments(); renderSlots(); }
 
   async function refresh() {
     const conn = document.getElementById("conn");

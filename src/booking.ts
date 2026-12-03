@@ -28,16 +28,16 @@ export type BookingDocuments = {
   clinics: { item(id: string, partitionKey: string): ReadItem };
 };
 
-function isConflict(error: unknown): boolean {
+export function isConflict(error: unknown): boolean {
   return typeof error === "object" && error !== null && "code" in error && error.code === 412;
 }
 
-function etag(response: ReadResult): string {
+export function etag(response: ReadResult): string {
   if (!response.etag) throw new Error("Booking document is missing an ETag");
   return response.etag;
 }
 
-async function readPatient(item: ReadItem): Promise<{ patient: Patient; version: string } | null> {
+export async function readPatient(item: ReadItem): Promise<{ patient: Patient; version: string } | null> {
   const response = await item.read();
   if (response.statusCode === 404) return null;
   return { patient: patientSchema.parse(response.resource), version: etag(response) };
@@ -48,7 +48,7 @@ function ownsSlot(slot: AppointmentSlot, request: BookingRequest): boolean {
     && slot.booking.patient_id === request.patientId && slot.booking.referral_id === request.referralId;
 }
 
-async function blockUnclaimedSlot(item: BookingItem, slot: AppointmentSlot, version: string): Promise<AppointmentSlot> {
+export async function blockUnclaimedSlot(item: BookingItem, slot: AppointmentSlot, version: string): Promise<AppointmentSlot> {
   if (slot.status !== "available") return slot;
   try {
     // Fence any in-flight duplicate claim before releasing the referral's intent.

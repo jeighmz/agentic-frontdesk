@@ -10,11 +10,12 @@ import {
 } from "../src/availability.ts";
 import { createApp } from "../src/app.ts";
 import { bookReferral, type BookingRequest } from "../src/booking.ts";
+import { rescheduleReferral } from "../src/rescheduling.ts";
 import { readConfig } from "../src/config.ts";
 import { ReferralFrontdesk } from "../src/referral-frontdesk.ts";
 import { ModelUsageLimitError } from "../src/model-guard.ts";
 import { ConversationRelay } from "../src/conversation-relay.ts";
-import { readAvailableSlots, readPatientsByFullName, type ReferralStore } from "../src/referral-store.ts";
+import { readAvailableSlots, readPatientsByFullName, readUpcomingAppointments, type ReferralStore } from "../src/referral-store.ts";
 import { generateClinics, generatePatients } from "../src/scripts/demo-data.ts";
 import { insertMissingSlots } from "../src/scripts/seed-availability.ts";
 import { normalizePatientFullName, type Patient } from "../src/referral-models.ts";
@@ -61,6 +62,15 @@ function fixture(interpreter?: ReferralInterpreter) {
       const memory = memoryBookingDocuments(clinics, [...records.values()], slots);
       try {
         return await bookReferral(memory.documents, request, () => now);
+      } finally {
+        for (const id of records.keys()) records.set(id, memory.storedPatient(id));
+        slots.splice(0, slots.length, ...slots.map((slot) => memory.storedSlot(slot.id, slot.clinic_id)));
+      }
+    },
+    async reschedule(request) {
+      const memory = memoryBookingDocuments(clinics, [...records.values()], slots);
+      try {
+        return await rescheduleReferral(memory.documents, request, () => now);
       } finally {
         for (const id of records.keys()) records.set(id, memory.storedPatient(id));
         slots.splice(0, slots.length, ...slots.map((slot) => memory.storedSlot(slot.id, slot.clinic_id)));
@@ -176,6 +186,27 @@ test("Cosmos availability reads use the clinic partition and service/status/time
       items: { query() { return { async fetchAll() { return { resources: [invalid] }; } }; } },
     }, clinic.id, referral.service, now));
   }
+});
+
+test("upcoming appointment query includes seeded bookings beyond the slot-list limit", async () => {
+  const clinics = generateClinics();
+  const patients = generatePatients(clinics, 42, asOf);
+  for (const patient of patients) {
+    const referral = patient.referrals[0]!;
+    referral.status = "scheduled";
+    referral.scheduling.status = "scheduled";
+    referral.scheduling.appointment_at = "2026-12-01T15:00:00.000Z";
+  }
+  const appointments = await readUpcomingAppointments({
+    items: { query(query) {
+      assert.doesNotMatch(query.query, /TOP/i);
+      assert.match(query.query, /r\.scheduling\.appointment_at > @now/);
+      assert.ok(query.parameters?.some((parameter) => parameter.name === "@now" && parameter.value === asOf));
+      return { async fetchAll() { return { resources: patients }; } };
+    } },
+  }, now);
+  assert.ok(appointments.length >= 100);
+  assert.ok(appointments.every((appointment) => Date.parse(appointment.startsAt) > now));
 });
 
 test("availability preferences use New York calendar windows, including daylight-saving changes", () => {
@@ -342,6 +373,41 @@ test("confirmation interpretation failures never fall back to booking", async (t
   assert.equal(booking.mock.callCount(), 0);
   assert.match((await f.handler.handle("call", clarified.turn, "yes")).reply.message, /Your demo appointment is booked/);
   assert.equal(booking.mock.callCount(), 1);
+});
+
+test("questions and quoted approvals cannot confirm even if an interpreter misclassifies them", async (t) => {
+  const interpreter = { async interpret() { return { action: "confirm_booking" as const }; } };
+  const interpreted = t.mock.method(interpreter, "interpret");
+  const f = fixture(interpreter);
+  const booking = t.mock.method(f.store, "book");
+  await f.handler.handle("call", 0, "");
+  await f.handler.handle("call", 1, f.patient.id);
+  const proposal = await f.handler.handle("call", 2, "book option one");
+  for (const [index, speech] of ["Would you say yes", '"yes"', "yes?"].entries()) {
+    const reply = await f.handler.handle("call", 3 + index, speech);
+    assert.equal(reply.reply.message, proposal.reply.message);
+  }
+  assert.equal(booking.mock.callCount(), 0);
+  assert.equal(interpreted.mock.callCount(), 0);
+});
+
+test("rescheduling requires an explicit local approval even if the interpreter guesses yes", async (t) => {
+  const f = fixture({ async interpret() { return { action: "confirm_booking" as const }; } });
+  const original = f.slots.find((slot) => slot.service === f.referral.service);
+  assert.ok(original);
+  f.referral.status = "scheduled";
+  f.referral.scheduling.status = "scheduled";
+  f.referral.scheduling.appointment_at = original.starts_at;
+  const move = t.mock.method(f.store, "reschedule");
+  await f.handler.handle("call", 0, "");
+  await f.handler.handle("call", 1, f.patient.id);
+  await f.handler.handle("call", 2, "reschedule");
+  const proposal = await f.handler.handle("call", 3, "book option one");
+  assert.match(proposal.reply.message, /Say yes to confirm/);
+  assert.equal((await f.handler.handle("call", 4, "I wonder whether yes is correct")).reply.message, proposal.reply.message);
+  assert.equal(move.mock.callCount(), 0);
+  assert.match((await f.handler.handle("call", 5, "yeah")).reply.message, /appointment is rescheduled/);
+  assert.equal(move.mock.callCount(), 1);
 });
 
 test("model choices not actually offered cannot book, and interpreter failures reprompt without ending the call", async (t) => {
@@ -554,9 +620,12 @@ test("the proposal tool stages only server-issued slots behind the deterministic
   plan = "propose_again";
   const held = await f.handler.handle("call", 4, "Could you grab a different time please?");
   assert.match(held.reply.message, /Say yes to confirm or no to discard/);
+  assert.equal(observed.length, 3);
+  const secondHeld = await f.handler.handle("call", 5, "I would like a different time");
+  assert.match(secondHeld.reply.message, /Say yes to confirm or no to discard/);
   assert.deepEqual(observed[3], { outcome: "confirmation_pending" });
   // Only the deterministic gate on the raw transcript triggers the store write.
-  const booked = await f.handler.handle("call", 5, "yes");
+  const booked = await f.handler.handle("call", 6, "yes");
   assert.match(booked.reply.message, /Your demo appointment is booked/);
   assert.equal(booking.mock.callCount(), 1);
   const request = booking.mock.calls[0]?.arguments[0];

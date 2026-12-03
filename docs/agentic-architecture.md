@@ -3,6 +3,14 @@
 Status: **phases 1–3 implemented** for the referral flow (see §4); later phases
 remain proposals.
 
+For proposed conversational skills and follow-up improvements, see
+[Conversational skills for the referral front desk](conversational-skills-proposal.md).
+The referral flow also supports separately confirmed rescheduling of future
+demo appointments. Its durable, recoverable move protocol and handling of
+seeded appointments are described in [the booking safeguards](../README.md#booking-safeguards-and-interrupted-requests).
+The model may stage a replacement but cannot submit it; the server's
+confirmation gate authorizes the move using bounded explicit approval phrases.
+
 This document assesses where the current architecture sits on the
 assistant-vs-agent spectrum and specifies the refactor that would make the
 system agentic while keeping every safety invariant the current design

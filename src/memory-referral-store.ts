@@ -4,11 +4,12 @@ import {
   type AppointmentSlot, type AvailabilityWindow,
 } from "./availability.ts";
 import { bookReferral, type BookingDocuments, type BookingRequest, type BookingResult } from "./booking.ts";
+import { rescheduleReferral, type RescheduleRequest, type RescheduleResult } from "./rescheduling.ts";
 import {
   clinicSchema, normalizePatientFullName, patientSchema,
   type Clinic, type Patient, type Service,
 } from "./referral-models.ts";
-import type { ReferralStore } from "./referral-store.ts";
+import { upcomingAppointments, type ReferralStore, type UpcomingAppointment } from "./referral-store.ts";
 import { generateClinics, generatePatients, validateDemoData } from "./scripts/demo-data.ts";
 
 type Stored = { value: unknown; version: number };
@@ -129,12 +130,24 @@ export class MemoryReferralStore implements ReferralStore {
     return bookReferral(this.documents(), request, this.now);
   }
 
+  async reschedule(request: RescheduleRequest): Promise<RescheduleResult> {
+    return rescheduleReferral(this.documents(), request, this.now);
+  }
+
   // Monitor views, mirroring CosmosReferralStore.
   async upcomingSlots(now: number, limit = 60): Promise<AppointmentSlot[]> {
     return this.allSlots()
       .filter((slot) => Date.parse(slot.starts_at) > now)
       .sort((left, right) => left.starts_at.localeCompare(right.starts_at))
       .slice(0, limit);
+  }
+
+  async upcomingAppointments(now: number): Promise<UpcomingAppointment[]> {
+    const patients: Patient[] = [];
+    for (const [key, stored] of this.data) {
+      if (key.startsWith("patients/")) patients.push(patientSchema.parse(structuredClone(stored.value)));
+    }
+    return upcomingAppointments(patients, now);
   }
 
   async listClinics(): Promise<Clinic[]> {
